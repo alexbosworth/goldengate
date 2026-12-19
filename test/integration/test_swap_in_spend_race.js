@@ -38,6 +38,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const outpoint = n => `${n.transaction_id}:${n.transaction_vout}`;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
@@ -160,13 +161,19 @@ test(`Swap in utxos spend replaced by HTLC`, async () => {
     const height = await getHeight({lnd: client.lnd});
 
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       public_key: htlcKey.public_key,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     // Sign the HTLC transactions that the service can publish
@@ -176,6 +183,7 @@ test(`Swap in utxos spend replaced by HTLC`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,
@@ -239,11 +247,12 @@ test(`Swap in utxos spend replaced by HTLC`, async () => {
 
     const htlcTx = componentsOfTransaction({transaction: htlc.transaction});
 
+    // The HTLC transaction change goes to a new shared address
     const changeVout = htlcTx.outputs.findIndex(output => {
-      return output.script === shared.output_script;
+      return output.script === swap.change_output_script;
     });
 
-    // The swap utxos are spent and the HTLC transaction change is left
+    // The swap utxos are spent by the HTLC transaction
     await asyncRetry({interval, times}, async () => {
       const scan = await getSharedUtxos({
         network,
@@ -252,12 +261,23 @@ test(`Swap in utxos spend replaced by HTLC`, async () => {
         min_height: start.current_block_height,
       });
 
-      deepEqual(
-        scan.utxos.map(outpoint),
-        [outpoint({transaction_id: htlc.id, transaction_vout: changeVout})],
-        'The HTLC transaction change is the only utxo left'
-      );
+      if (!!scan.utxos.length) {
+        throw new Error('ExpectedSwapUtxosSpentByHtlcTransaction');
+      }
     });
+
+    const change = await getSharedUtxos({
+      network,
+      address: swap.change_address,
+      lnd: client.lnd,
+      min_height: start.current_block_height,
+    });
+
+    deepEqual(
+      change.utxos.map(outpoint),
+      [outpoint({transaction_id: htlc.id, transaction_vout: changeVout})],
+      'The HTLC transaction change is the only utxo at the new address'
+    );
 
     const htlcScript = outputScriptForAddress({
       network,

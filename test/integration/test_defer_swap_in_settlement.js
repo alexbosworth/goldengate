@@ -30,6 +30,7 @@ const {signSwapInServiceFallback} = require('./../../');
 const {staticAddressSwapServer} = require('./../macros');
 const {subscribeToSwapInStatus} = require('./../../');
 const {waitForSameChainTip} = require('./../macros');
+const {waitForSettledInvoice} = require('./../macros');
 
 const bufferAsHex = buffer => buffer.toString('hex');
 const cltvDelta = 50;
@@ -41,6 +42,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
 const swapFee = 1000;
@@ -172,13 +174,19 @@ test(`Defer swap in settlement`, async () => {
     const height = await getHeight({lnd: client.lnd});
 
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: quote.fee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       is_fast: true,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     const [quoteRequest] = swapServer.requests.loopInQuote;
@@ -193,6 +201,7 @@ test(`Defer swap in settlement`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,
@@ -244,6 +253,9 @@ test(`Defer swap in settlement`, async () => {
       return await pay({lnd: server.lnd, request: invoice.request});
     });
 
+    // The payment can be reclaimed until it is settled
+    await waitForSettledInvoice({id: swap.id, lnd: client.lnd});
+
     const askedAgain = once(sub, 'coop_settlement');
 
     // The service asks again to cosign the sweep
@@ -267,7 +279,12 @@ test(`Defer swap in settlement`, async () => {
       prevouts: paidSettlement.prevouts,
       psbt: paidSettlement.psbt,
       service_public_key: address.service_public_key,
-      swaps: [{utxos, id: swap.id, tokens: swap.tokens}],
+      swaps: [{
+        utxos,
+        change_output_script: swap.change_output_script,
+        id: swap.id,
+        tokens: swap.tokens,
+      }],
     });
 
     const sweep = await swept;

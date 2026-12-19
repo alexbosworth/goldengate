@@ -8,6 +8,7 @@ const {decodePsbt} = require('psbt');
 const {idForTransaction} = require('@alexbosworth/blockchain');
 const {makeLnd} = require('mock-lnd');
 const {makeRpcError} = require('mock-lnd');
+const {pointFromScalar} = require('tiny-secp256k1');
 const {v1HashToSign} = require('p2tr');
 
 const {sharedAddressCosigner} = require('./../macros');
@@ -23,6 +24,7 @@ const expiry = 14400;
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const invalidSignature = 'error combining signatures: error combining partial signature: error combining partial signature: final signature is invalid';
 const metadata = {get: () => []};
+const otherSecret = Buffer.alloc(32, 3).toString('hex');
 const outpoint = n => `${n.transaction_id}:${n.transaction_vout}`;
 const serviceKey = '024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766';
 const sha256 = hex => createHash('sha256').update(Buffer.from(hex, 'hex'));
@@ -50,6 +52,26 @@ const address = sharedAddressScript({
   network: 'btc',
   server_public_key: serviceKey,
 });
+
+// The client key of another shared address
+const otherKey = bufferAsHex(pointFromScalar(hexAsBuffer(otherSecret)));
+
+// Another shared address of the client
+const otherAddress = sharedAddressScript({
+  expiry,
+  client_public_key: otherKey,
+  network: 'btc',
+  server_public_key: serviceKey,
+});
+
+// Utxos where the second utxo is at the other shared address
+const mixed = [utxo, {...utxos[1], key_family: 42061, key_index: 2}];
+
+// The address descriptor of the other shared address
+const otherDescriptor = {
+  pk_script: otherAddress.output_script,
+  pubkey: otherKey,
+};
 
 // The spends were checked with an independent implementation
 const spend = {
@@ -81,10 +103,23 @@ const dustSpend = {
   transaction: '020000000001029a4585773ce2ccd7a585c331d60a60d1e3b7d28cbb2ede3bc55445342f12f54b01000000000000000086d9576498ea764b49243efeb05df625010438c6a55d5b578de4ff00c9b4c1db03000000000000000001ec91040000000000160014751e76e8199196d454941c45d1b3a323f1433bd60140b5fdb95df3d4cd8a4d07acd3961552528c9a9be2148d024a820062cef40d4b9698dd189a3868e7defdc8f941745eee637b62815f6554e297bfcea7cefeec4d1e0140bbc8056d5c995d784767fc1673b75be26f8afc110f870b5610cfc6bb71fe7244a7fd5c9824f7714d7895bc3a4aa33e2a9bffd4a7429ab61eb9528a42d054544e00000000',
 };
 
-// A fake LND with the client key of the shared address
+// A spend of 210000 from two shared addresses with change to a new address
+const mixedSpend = {
+  digests: [
+    '8eb55617af36a2aa84aba98f05bb7628e8781e21d97f0437163c4977109cdcea',
+    '564a1006a4b1e325a4e2a6577db71f30025948505650b0955e50f55b5e8be3d6',
+  ],
+  id: '32f9aca766aa79eb1423de49cd551bc201d0468a37ecbad9a4a9fa026b504a52',
+  transaction: '020000000001029a4585773ce2ccd7a585c331d60a60d1e3b7d28cbb2ede3bc55445342f12f54b01000000000000000086d9576498ea764b49243efeb05df625010438c6a55d5b578de4ff00c9b4c1db030000000000000000025034030000000000160014751e76e8199196d454941c45d1b3a323f1433bd6005e0100000000002251202b7e183c4739a9d6349a731bd604742f39ae1922d4a852a27f4a68e5991b18af0140c992bb84ff0107b5f7ebf7a153797f7b0899c802d0cc9539a79339847e0a2c05d6bb47ac949b5c636d4bcf55694af8e988e60066a541d9017138b08fe575241f0140a9e4e8a155914951ea56298a79b6eaa8e8f4dbced8a62ed0d8834cab8e73231c5ddc7b9414f79f58f50b1aef3a5c36534ef39e6a620ddad78a52b4c1407b020a00000000',
+};
+
+// A fake LND with the client keys of the shared addresses
 const clientLnd = args => makeLnd({
   failures: args.failures,
-  keys: [{family: 42060, index: 7, secret: clientSecret}],
+  keys: [
+    {family: 42060, index: 7, secret: clientSecret},
+    {family: 42061, index: 2, secret: otherSecret},
+  ],
 });
 
 // A fake LND where a signer method fails, after calls that succeed
@@ -119,6 +154,20 @@ const shortSignatureLnd = () => {
   });
 
   return lnd;
+};
+
+// The shared address of a utxo address descriptor
+const cosignedAddress = ({descriptor}) => {
+  const clientPublicKey = bufferAsHex(descriptor.pubkey);
+
+  const shared = sharedAddressScript({
+    expiry,
+    client_public_key: clientPublicKey,
+    network: 'btc',
+    server_public_key: serviceKey,
+  });
+
+  return {client_public_key: clientPublicKey, root_hash: shared.root_hash};
 };
 
 // A fake swap service that cosigns every utxo in the spend PSBT
@@ -158,7 +207,10 @@ const makeService = ({err, respond}) => {
       const signingInfo = inputs.reduce((sum, input, vin) => {
         const key = `${input.id}:${input.vout}`;
 
-        const nonce = cosigner.nonceFor(key);
+        // The service cosigns with the shared address of the utxo
+        const nonce = cosigner.nonceFor(key, cosignedAddress({
+          descriptor: req.deposit_to_client_pubkeys[key],
+        }));
 
         const {hash} = v1HashToSign({spends, transaction, vin, sighash: 0});
 
@@ -222,6 +274,19 @@ const startedSessions = ({calls}) => calls
   .filter(n => n.method === 'muSig2CreateSession' && !!n.response)
   .map(n => n.response);
 
+// Utxo address descriptors with hex keys and scripts
+const hexDescriptors = descriptors => {
+  return Object.keys(descriptors).reduce((sum, key) => {
+    sum[key] = {
+      pk_script: bufferAsHex(descriptors[key].pk_script),
+      pubkey: bufferAsHex(descriptors[key].pubkey),
+    };
+
+    return sum;
+  },
+  {});
+};
+
 // The client nonces, spent outputs and transaction id in a service request
 const requestOf = ({lnd, req}) => {
   const psbt = decodePsbt({psbt: bufferAsHex(req.withdrawal_psbt)});
@@ -240,7 +305,12 @@ const requestOf = ({lnd, req}) => {
   },
   {});
 
-  return {id, nonces, spends: psbt.inputs.map(input => input.witness_utxo)};
+  return {
+    id,
+    nonces,
+    descriptors: hexDescriptors(req.deposit_to_client_pubkeys),
+    spends: psbt.inputs.map(input => input.witness_utxo),
+  };
 };
 
 // The indexes of the started sessions that the client LND was asked to end
@@ -259,6 +329,12 @@ const signedDigests = ({calls}) => calls
   .filter(n => n.method === 'muSig2Sign')
   .map(n => bufferAsHex(n.args.message_digest));
 
+// The address descriptors of the utxos at the default shared address
+const descriptors = {
+  [outpoint(utxos[0])]: {pk_script: address.output_script, pubkey: clientKey},
+  [outpoint(utxos[1])]: {pk_script: address.output_script, pubkey: clientKey},
+};
+
 // The outcome of a spend: the signed spend and the request to the service
 const spendFor = ({digests, id, transaction}) => ({
   digests,
@@ -266,6 +342,7 @@ const spendFor = ({digests, id, transaction}) => ({
   transaction,
   cleaned: [],
   requests: [{
+    descriptors,
     id,
     nonces: {[outpoint(utxos[0])]: 0, [outpoint(utxos[1])]: 1},
     spends: spentOutputs,
@@ -359,6 +436,16 @@ const tests = [
     error: [400, 'ExpectedKeyIndexForSharedUtxosSpend'],
   },
   {
+    args: makeArgs({key_family: -1}),
+    description: 'A key family is expected to not be negative',
+    error: [400, 'ExpectedKeyFamilyForSharedUtxosSpend'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A key index is expected to fit a key locator',
+    error: [400, 'ExpectedKeyIndexForSharedUtxosSpend'],
+  },
+  {
     args: makeArgs({lnd: undefined}),
     description: 'An LND object is expected',
     error: [400, 'ExpectedAuthenticatedLndForSharedUtxosSpend'],
@@ -389,6 +476,21 @@ const tests = [
     error: [400, 'ExpectedSweepAddressForSharedUtxosSpend'],
   },
   {
+    args: makeArgs({utxos: [{...utxo, key_family: '1'}]}),
+    description: 'Utxo key families are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysForSharedUtxosSpend'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxo, key_index: '1'}]}),
+    description: 'Utxo key indexes are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysForSharedUtxosSpend'],
+  },
+  {
+    args: makeArgs({change_address: 'address'}),
+    description: 'A valid change address is expected',
+    error: [400, 'ExpectedValidChangeAddressForSharedUtxosSpend'],
+  },
+  {
     args: makeArgs({tokens: 1.5}),
     description: 'Tokens to spend are expected to be a whole number',
     error: [400, 'ExpectedValidTokensForSharedUtxosSpend'],
@@ -413,7 +515,7 @@ const tests = [
     error: [400, 'ExpectedMoreUtxosToPayForSharedUtxosSpend'],
   },
   {
-    args: makeArgs({utxos: [{...utxo, tokens: 700}]}),
+    args: makeArgs({utxos: [{...utxo, tokens: 490}]}),
     description: 'A spend cannot be dust',
     error: [400, 'ExpectedMoreTokensToSpendSharedUtxos', {fee: 198}],
   },
@@ -635,6 +737,32 @@ const tests = [
     args: makeArgs({tokens: 299500}),
     description: 'Change that would be dust is given to miners',
     expected: spendFor(dustSpend),
+  },
+  {
+    args: makeArgs({
+      change_address: otherAddress.address,
+      tokens: 210000,
+      utxos: mixed,
+    }),
+    description: 'Spend utxos of shared addresses with a change address',
+    expected: {
+      cleaned: [],
+      digests: mixedSpend.digests,
+      id: mixedSpend.id,
+      requests: [{
+        descriptors: {
+          [outpoint(utxos[0])]: descriptors[outpoint(utxos[0])],
+          [outpoint(utxos[1])]: otherDescriptor,
+        },
+        id: mixedSpend.id,
+        nonces: {[outpoint(utxos[0])]: 0, [outpoint(utxos[1])]: 1},
+        spends: [
+          spentOutputs[0],
+          {script_pub: otherAddress.output_script, tokens: utxos[1].tokens},
+        ],
+      }],
+      transaction: mixedSpend.transaction,
+    },
   },
 ];
 

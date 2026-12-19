@@ -7,10 +7,10 @@ const swapInFallbackFee = require('./swap_in_fallback_fee');
 
 const emptyScript = '';
 const {isArray} = Array;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
-const isHex = n => !!n && !(n.length % 2) && /^[0-9A-F]*$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]+$/i.test(n);
 const {isInteger} = Number;
-const isP2tr = n => !!n && /^5120[0-9A-F]{64}$/i.test(n);
+const isP2tr = n => typeof n === 'string' && /^5120[0-9A-F]{64}$/i.test(n);
 const {isSafeInteger} = Number;
 const locktime = 0;
 const maxVout = 4294967295;
@@ -25,10 +25,12 @@ const version = 2;
 
   {
     utxos: [{
+      [output_script]: <Utxo Shared Address Output Script Hex String>
       tokens: <Utxo Tokens Number>
       transaction_id: <Utxo Transaction Id Hex String>
       transaction_vout: <Utxo Transaction Output Index Number>
     }]
+    [change_output_script]: <Change Shared Address Output Script Hex String>
     fee_tokens_per_kw: <Fee Tokens Per Thousand Weight Units Number>
     output_script: <Shared Address Output Script Hex String>
     script: <Swap HTLC Witness Script Hex String>
@@ -58,6 +60,11 @@ module.exports = args => {
       return false;
     }
 
+    // A utxo can be at a different shared address than the default one
+    if (utxo.output_script !== undefined && !isP2tr(utxo.output_script)) {
+      return false;
+    }
+
     return isSafeInteger(utxo.tokens) && utxo.tokens > 0;
   };
 
@@ -80,7 +87,13 @@ module.exports = args => {
     throw new Error('ExpectedSharedAddressOutputScriptForServiceFallbackTx');
   }
 
-  if (!isHex(args.script)) {
+  const changeScript = args.change_output_script;
+
+  if (changeScript !== undefined && !isP2tr(changeScript)) {
+    throw new Error('ExpectedChangeOutputScriptForServiceFallbackTx');
+  }
+
+  if (!isHex(args.script) || !!(args.script.length % 2)) {
     throw new Error('ExpectedHtlcScriptForServiceFallbackTx');
   }
 
@@ -106,14 +119,14 @@ module.exports = args => {
     throw new Error('ExpectedSwapTokensAboveServiceFallbackFee');
   }
 
-  // The HTLC output comes first, then any change back to the shared address
+  // The HTLC output comes first, then any change back to a shared address
   const outputs = [{
     script: p2wshOutputScript({script: args.script}).output,
     tokens: args.tokens - fee,
   }];
 
   if (!!change) {
-    outputs.push({script: args.output_script, tokens: change});
+    outputs.push({script: changeScript || args.output_script, tokens: change});
   }
 
   const {transaction} = encodeTransaction({
@@ -130,7 +143,7 @@ module.exports = args => {
 
   // Every utxo input spends a shared address output
   const spends = args.utxos.map(utxo => ({
-    script: args.output_script,
+    script: utxo.output_script || args.output_script,
     tokens: utxo.tokens,
   }));
 

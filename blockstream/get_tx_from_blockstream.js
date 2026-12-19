@@ -7,8 +7,8 @@ const {returnResult} = require('asyncjs-util');
 const {apis} = require('./conf/blockstream-info');
 
 const defaultInterval = n => 50 * Math.pow(2, n);
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
-const isHex = n => !!n && !(n.length % 2) && /^[0-9A-F]*$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]+$/i.test(n);
 
 /** Get raw transaction hex
 
@@ -64,7 +64,7 @@ module.exports = ({id, interval, network, request, retries}, cbk) => {
               return cbk([503, 'FailedToGetRawTransaction', {err}]);
             }
 
-            if (!isHex(transaction)) {
+            if (!isHex(transaction) || !!(transaction.length % 2)) {
               return cbk([503, 'ExpectedTransactionInResponse']);
             }
 

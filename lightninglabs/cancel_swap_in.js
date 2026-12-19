@@ -3,7 +3,7 @@ const {returnResult} = require('asyncjs-util');
 
 const abandonedMessage = 'client did not provide fallback tx signatures';
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 
 /** Cancel a swap in before signing its HTLC transactions
 

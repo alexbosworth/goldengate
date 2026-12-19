@@ -1,4 +1,5 @@
 const asyncEachSeries = require('async/eachSeries');
+const asyncMapSeries = require('async/mapSeries');
 const asyncTimesSeries = require('async/timesSeries');
 const {beginGroupSigningSession} = require('ln-service');
 const {componentsOfTransaction} = require('@alexbosworth/blockchain');
@@ -108,7 +109,12 @@ const withWitnesses = ({inputs, outputs, witnesses}) => {
   clients can swap with it through the real swap service gRPC interface
 
   The server learns about utxos sent to the shared address through `addUtxos`
-  since it does not watch the chain
+  since it does not watch the chain. A utxo added with its output script is
+  checked against the shared address that the client says it is at
+
+  Like the Lightning Labs swap service, utxos at shared addresses other than
+  the address of the registered client key need an address descriptor, and
+  swap change can go to another shared address with a change output
 
   A client can defer cosigning a sweep, then `resendSweep` asks it again
 
@@ -128,7 +134,12 @@ const withWitnesses = ({inputs, outputs, witnesses}) => {
 
   @returns via Promise
   {
-    addUtxos: <Add Shared Address Utxos Function> ({utxos}) => {}
+    addUtxos: <Add Shared Address Utxos Function> ({utxos: [{
+      [script]: <Utxo Output Script Hex String>
+      tokens: <Utxo Tokens Number>
+      transaction_id: <Utxo Transaction Id Hex String>
+      transaction_vout: <Utxo Transaction Output Index Number>
+    }]}) => {}
     cert: <Base64 Encoded TLS Certificate String>
     changeNextSwapResponse: <Change Next Swap Response Function> (change) => {}
     htlc_private_key: <Service HTLC Claim Private Key Hex String>
@@ -179,27 +190,62 @@ module.exports = async args => {
     return keys.server;
   };
 
-  // The shared address of the client
-  const sharedAddress = async () => {
+  // The shared address of a client key, by default the registered key
+  const sharedAddress = async clientKey => {
     const key = await getKey();
 
-    return sharedAddressScript({
-      client_public_key: client.public_key,
+    const address = sharedAddressScript({
+      client_public_key: clientKey || client.public_key,
       expiry: args.expiry,
       network: args.network,
       server_public_key: key.public_key,
     });
+
+    return {...address, client_public_key: clientKey || client.public_key};
   };
 
-  // Begin a MuSig2 session to sign for the shared address with the client
-  const beginSession = async () => {
-    const [address, key] = await Promise.all([sharedAddress(), getKey()]);
+  // The shared address of an address descriptor, by default the registered
+  const addressFor = async descriptor => {
+    // Exit early when there is no descriptor for another shared address
+    if (!descriptor) {
+      return await sharedAddress();
+    }
+
+    const address = await sharedAddress(bufferAsHex(descriptor.pubkey));
+
+    // The descriptor output script has to be for the descriptor client key
+    if (bufferAsHex(descriptor.pk_script) !== address.output_script) {
+      throw new Error('ExpectedDescriptorScriptForDescriptorClientKey');
+    }
+
+    return address;
+  };
+
+  // The shared addresses of outpoints, checking the scripts of known utxos
+  const addressesFor = async ({descriptors, outpoints}) => {
+    return await asyncMapSeries(outpoints, async key => {
+      const address = await addressFor((descriptors || {})[key]);
+
+      const script = !!known[key] ? known[key].script : undefined;
+
+      // A known utxo output script has to be the shared address
+      if (!!script && script !== address.output_script) {
+        throw new Error('ExpectedUtxoAtDescriptorSharedAddress');
+      }
+
+      return address;
+    });
+  };
+
+  // Begin a MuSig2 session to sign for a shared address with the client
+  const beginSession = async address => {
+    const key = await getKey();
 
     const session = await beginGroupSigningSession({
       key_family: args.key_family,
       key_index: key.index,
       lnd: args.lnd,
-      public_keys: [client.public_key],
+      public_keys: [address.client_public_key],
       root_hash: address.root_hash,
     });
 
@@ -212,9 +258,7 @@ module.exports = async args => {
   };
 
   // Combine a client signature with the signature of a server session
-  const combine = async ({hash, nonce, session, signature}) => {
-    const address = await sharedAddress();
-
+  const combine = async ({address, hash, nonce, session, signature}) => {
     await updateGroupSigningSession({
       hash,
       id: session.id,
@@ -242,14 +286,14 @@ module.exports = async args => {
   };
 
   // Sign the HTLC transaction of a fee rate with the client signatures
-  const signHtlc = async ({address, htlc, request, spends, swap}) => {
+  const signHtlc = async ({htlc, request, spends, swap}) => {
     const {nonces, sigs} = request[htlc.info];
     const sessions = swap.sessions[htlc.type];
 
     const tx = htlcTransaction({
       fee_rate: htlc.rate,
       htlc_script: swap.htlc_script,
-      output_script: address.output_script,
+      output_script: swap.change_script,
       tokens: swap.tokens,
       utxos: swap.utxos,
     });
@@ -267,6 +311,7 @@ module.exports = async args => {
 
       const signature = await combine({
         hash,
+        address: swap.addresses[vin],
         nonce: nonces[vin],
         session: sessions[vin],
         signature: sigs[vin],
@@ -287,11 +332,10 @@ module.exports = async args => {
 
   // Sign a sweep with the client signatures for the swept utxos
   const signSweep = async ({request, sweep}) => {
-    const address = await sharedAddress();
     const tx = componentsOfTransaction({transaction: sweep.transaction});
 
-    const spends = sweep.utxos.map(utxo => ({
-      script: address.output_script,
+    const spends = sweep.utxos.map((utxo, vin) => ({
+      script: sweep.addresses[vin].output_script,
       tokens: utxo.tokens,
     }));
 
@@ -312,6 +356,7 @@ module.exports = async args => {
 
       const signature = await combine({
         hash,
+        address: sweep.addresses[vin],
         nonce: info.nonce,
         session: sweep.sessions[vin],
         signature: info.sig,
@@ -332,6 +377,21 @@ module.exports = async args => {
       outputs: tx.outputs,
       version: tx.version,
     });
+  };
+
+  // The output script of swap change, at the change shared address if named
+  const swapChangeScript = async ({change, tokens}) => {
+    // Exit early when change goes back to the registered shared address
+    if (!change) {
+      return (await sharedAddress()).output_script;
+    }
+
+    // A change output is only for a swap that has change
+    if (!tokens || Number(change.amount) !== tokens) {
+      throw new Error('ExpectedChangeOutputAmountForSwapChange');
+    }
+
+    return (await addressFor(change.static_address)).output_script;
   };
 
   // Send a notification to the clients that are subscribed
@@ -379,16 +439,14 @@ module.exports = async args => {
         throw new Error(abandonedSwapMessage);
       }
 
-      const address = await sharedAddress();
-
-      const spends = swap.utxos.map(utxo => ({
-        script: address.output_script,
+      const spends = swap.utxos.map((utxo, vin) => ({
+        script: swap.addresses[vin].output_script,
         tokens: utxo.tokens,
       }));
 
       // Combine the signatures of every HTLC transaction, failing on bad ones
       await asyncEachSeries(htlcTypes, async htlc => {
-        const signed = await signHtlc({address, htlc, request, spends, swap});
+        const signed = await signHtlc({htlc, request, spends, swap});
 
         return swap.htlcs.push(signed);
       });
@@ -449,8 +507,6 @@ module.exports = async args => {
     serverPsbtWithdrawDeposits: async ({request}) => {
       requests.serverPsbtWithdrawDeposits.push(request);
 
-      const address = await sharedAddress();
-
       const psbt = decodePsbt({psbt: bufferAsHex(request.withdrawal_psbt)});
 
       const spends = psbt.inputs.map(({witness_utxo}) => ({
@@ -458,21 +514,31 @@ module.exports = async args => {
         tokens: witness_utxo.tokens,
       }));
 
-      // Only shared address utxos are cosigned
-      if (spends.some(n => n.script !== address.output_script)) {
-        throw new Error('ExpectedSharedAddressUtxosToCosignSpendOf');
-      }
-
       const transaction = psbt.unsigned_transaction;
 
       const {inputs} = componentsOfTransaction({transaction});
+
+      // Every input spends a shared address, which a descriptor can name
+      const addresses = await addressesFor({
+        descriptors: request.deposit_to_client_pubkeys,
+        outpoints: inputs.map(n => `${n.id}:${n.vout}`),
+      });
+
+      const isShared = (spend, vin) => {
+        return spend.script === addresses[vin].output_script;
+      };
+
+      // Only shared address utxos are cosigned
+      if (!spends.every(isShared)) {
+        throw new Error('ExpectedSharedAddressUtxosToCosignSpendOf');
+      }
 
       const signingInfo = {};
 
       // Each input is cosigned with a signing session of its own
       await asyncTimesSeries(inputs.length, async vin => {
         const key = `${inputs[vin].id}:${inputs[vin].vout}`;
-        const session = await beginSession();
+        const session = await beginSession(addresses[vin]);
 
         const {hash} = v1HashToSign({
           spends,
@@ -515,6 +581,19 @@ module.exports = async args => {
         throw new Error('ExpectedKnownUtxosToSwapIn');
       }
 
+      // Utxos at other shared addresses have address descriptors
+      const addresses = await addressesFor({
+        descriptors: request.deposit_to_client_pubkeys,
+        outpoints: request.deposit_outpoints,
+      });
+
+      const tokens = Number(request.amount) || sumOf(utxos);
+
+      const changeTo = await swapChangeScript({
+        change: request.change_output,
+        tokens: sumOf(utxos) - tokens,
+      });
+
       const height = await getHeight({lnd: args.lnd});
 
       const timeout = height.current_block_height + args.cltv_delta;
@@ -533,21 +612,23 @@ module.exports = async args => {
 
       // Every utxo has a signing session for every HTLC fee rate
       await asyncEachSeries(htlcTypes, async ({type}) => {
-        sessions[type] = await asyncTimesSeries(utxos.length, beginSession);
+        sessions[type] = await asyncMapSeries(addresses, beginSession);
 
         return;
       });
 
       swaps[id] = {
+        addresses,
         sessions,
         timeout,
+        tokens,
         utxos,
+        change_script: changeTo,
         htlc_script: outputScriptForAddress({
           address,
           network: args.network,
         }).script,
         htlcs: [],
-        tokens: Number(request.amount) || sumOf(utxos),
       };
 
       const response = htlcTypes.reduce((sum, {info, rate, type}) => {
@@ -600,7 +681,6 @@ module.exports = async args => {
 
     // Make a sweep of the swap utxos and ask the client to cosign it
     sweep: async ({address, fee, id}) => {
-      const shared = await sharedAddress();
       const swap = swaps[id];
 
       const change = sumOf(swap.utxos) - swap.tokens;
@@ -609,9 +689,9 @@ module.exports = async args => {
 
       const sweepOutput = {script: output.script, tokens: swap.tokens - fee};
 
-      // The swap change goes back to the shared address
+      // The swap change goes back to its shared address
       const changeOutputs = !change ? [] : [{
-        script: shared.output_script,
+        script: swap.change_script,
         tokens: change,
       }];
 
@@ -628,7 +708,7 @@ module.exports = async args => {
       const transaction = decodePsbt({psbt}).unsigned_transaction;
 
       // Every swept utxo has a signing session
-      const sessions = await asyncTimesSeries(swap.utxos.length, beginSession);
+      const sessions = await asyncMapSeries(swap.addresses, beginSession);
 
       // Each swept utxo has the nonce of its signing session
       const depositToNonces = swap.utxos.reduce((sum, utxo, i) => {
@@ -638,9 +718,9 @@ module.exports = async args => {
       },
       {});
 
-      const prevoutInfo = swap.utxos.map(utxo => ({
+      const prevoutInfo = swap.utxos.map((utxo, vin) => ({
         output_index: utxo.transaction_vout,
-        pk_script: hexAsBuffer(shared.output_script),
+        pk_script: hexAsBuffer(swap.addresses[vin].output_script),
         txid_bytes: reversed(hexAsBuffer(utxo.transaction_id)),
         value: String(utxo.tokens),
       }));
@@ -661,6 +741,7 @@ module.exports = async args => {
           reject,
           resolve,
           sessions,
+          addresses: swap.addresses,
           transaction,
           id: idForTransaction({transaction}).id,
           utxos: swap.utxos,

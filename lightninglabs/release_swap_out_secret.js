@@ -4,7 +4,7 @@ const {returnResult} = require('asyncjs-util');
 const {protocolVersion} = require('./conf/swap_service');
 
 const bufferFromHex = hex => Buffer.from(hex, 'hex');
-const isPreimage = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isPreimage = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 
 /** Release the swap secret to the swap server to obtain inbound more quickly
 

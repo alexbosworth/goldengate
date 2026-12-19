@@ -12,24 +12,24 @@
     "url": "https://github.com/alexbosworth/goldengate/issues"
   },
   "dependencies": {
-    "@alexbosworth/blockchain": "5.0.0",
+    "@alexbosworth/blockchain": "6.0.0",
     "@grpc/grpc-js": "1.14.7",
     "@grpc/proto-loader": "0.8.1",
     "async": "3.2.6",
-    "asyncjs-util": "1.2.12",
+    "asyncjs-util": "1.2.14",
     "auth-header": "1.0.0",
     "bip65": "1.0.3",
     "bip68": "1.0.4",
     "bitcoin-ops": "1.4.1",
-    "ln-service": "61.1.0",
+    "ln-service": "63.0.1",
     "macaroon": "3.0.4",
-    "p2tr": "4.0.0",
-    "psbt": "8.0.0",
+    "p2tr": "5.1.0",
+    "psbt": "9.1.1",
     "tiny-secp256k1": "2.2.5"
   },
   "description": "Tools for working with hash timelock contract swaps",
   "devDependencies": {
-    "ln-docker-daemons": "9.1.0",
+    "ln-docker-daemons": "9.4.1",
     "mock-lnd": "5.1.1"
   },
   "engines": {
@@ -60,5 +60,5 @@
     "integration-tests": "node test/integration",
     "test": "node --experimental-test-coverage --test test/blockstream/*.js test/chain/*.js test/funding/*.js test/grpc/*.js test/lightninglabs/*.js test/script/*.js test/service/*.js test/taproot/*.js test/transactions/*.js"
   },
-  "version": "18.0.0"
+  "version": "19.0.0"
 }

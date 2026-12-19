@@ -5,6 +5,7 @@ const test = require('node:test');
 
 const {makeLnd} = require('mock-lnd');
 const {makeRpcError} = require('mock-lnd');
+const {pointFromScalar} = require('tiny-secp256k1');
 
 const {sharedAddressCosigner} = require('./../macros');
 const {sharedAddressScript} = require('./../../');
@@ -23,6 +24,7 @@ const infoKeys = {
   standard: 'standard_htlc_info',
 };
 const metadata = {get: () => []};
+const otherSecret = Buffer.alloc(32, 3).toString('hex');
 const range = count => [...Array(count).keys()];
 const serviceKey = '024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766';
 const sha256 = hex => createHash('sha256').update(Buffer.from(hex, 'hex'));
@@ -55,6 +57,30 @@ const address = sharedAddressScript({
   server_public_key: serviceKey,
 });
 
+// The client key of another shared address
+const otherKey = bufferAsHex(pointFromScalar(Buffer.from(otherSecret, 'hex')));
+
+// Another shared address of the client
+const otherAddress = sharedAddressScript({
+  expiry,
+  client_public_key: otherKey,
+  network: 'btc',
+  server_public_key: serviceKey,
+});
+
+// Utxos where the second utxo is at the other shared address
+const mixed = [utxos[0], {...utxos[1], key_family: 42061, key_index: 2}];
+
+// The shared address that the service cosigns a utxo with
+const cosignedAddress = utxo => {
+  // Exit early when the utxo is at the default shared address
+  if (utxo.key_family === undefined) {
+    return undefined;
+  }
+
+  return {client_public_key: otherKey, root_hash: otherAddress.root_hash};
+};
+
 const {script} = swapScriptV2({
   claim_public_key: serviceKey,
   hash: id,
@@ -74,7 +100,9 @@ const makeService = () => {
   // Every service starts the same sessions in order, so the nonces match
   const noncesFor = (inputs, set) => types.map(type => {
     return inputs.map((utxo, vin) => {
-      return cosigner.nonceFor(`${set}:${type}:${vin}`);
+      const key = `${set}:${type}:${vin}`;
+
+      return cosigner.nonceFor(key, cosignedAddress(utxo));
     });
   });
 
@@ -82,6 +110,7 @@ const makeService = () => {
     cosigner,
     pushes,
     many: noncesFor(many, 'many'),
+    mixed: noncesFor(mixed, 'mixed'),
     nonces: noncesFor(utxos, 'utxos'),
     pushStaticAddressHtlcSigs: (args, auth, cbk) => {
       if (auth !== metadata) {
@@ -111,24 +140,45 @@ const manyFallbacks = fallbacks.map((fallback, i) => ({
   nonces: serviceNonces.many[i],
 }));
 
+// The service nonces for utxos at different shared addresses
+const mixedFallbacks = fallbacks.map((fallback, i) => ({
+  ...fallback,
+  nonces: serviceNonces.mixed[i],
+}));
+
 // Sign the extreme fee HTLC first, then the standard and high fee HTLCs
 const order = [2, 0, 1];
+
+// The shared address that a utxo is at
+const addressOf = utxo => !cosignedAddress(utxo) ? address : otherAddress;
+
+// A utxo with the output script of the shared address that it is at
+const withScript = utxo => ({
+  output_script: addressOf(utxo).output_script,
+  tokens: utxo.tokens,
+  transaction_id: utxo.transaction_id,
+  transaction_vout: utxo.transaction_vout,
+});
 
 // The unsigned HTLC transactions of fallbacks that spend utxos
 const unsignedFor = spend => spend.fallbacks.map(fallback => {
   return swapInServiceFallbackTx({
     script,
+    change_output_script: spend.change_output_script,
     fee_tokens_per_kw: fallback.fee_tokens_per_kw,
     output_script: address.output_script,
     tokens: 251000,
-    utxos: spend.utxos,
+    utxos: spend.utxos.map(utxo => withScript(utxo)),
   });
 });
 
-// A fake LND with the client key of the shared address
+// A fake LND with the client keys of the shared addresses
 const clientLnd = args => makeLnd({
   failures: args.failures,
-  keys: [{family: 42060, index: 7, secret: clientSecret}],
+  keys: [
+    {family: 42060, index: 7, secret: clientSecret},
+    {family: 42061, index: 2, secret: otherSecret},
+  ],
 });
 
 // A fake LND where a signer method fails
@@ -299,6 +349,26 @@ const tests = [
     error: [400, 'ExpectedUtxosToSignServiceFallback'],
   },
   {
+    args: makeArgs({utxos: [null]}),
+    description: 'Utxos are expected to be objects',
+    error: [400, 'ExpectedValidUtxoKeysToSignServiceFallback'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxos[0], key_family: '1'}]}),
+    description: 'A utxo key family is expected to be a number',
+    error: [400, 'ExpectedValidUtxoKeysToSignServiceFallback'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxos[0], key_index: '1'}]}),
+    description: 'A utxo key index is expected to be a number',
+    error: [400, 'ExpectedValidUtxoKeysToSignServiceFallback'],
+  },
+  {
+    args: makeArgs({change_output_script: script}),
+    description: 'A change output script is expected to be a taproot script',
+    error: [400, 'ExpectedChangeScriptToSignServiceFallback'],
+  },
+  {
     args: makeArgs({expiry: undefined}),
     description: 'A shared address expiry is expected',
     error: [400, 'ExpectedAddressExpiryToSignServiceFallback'],
@@ -383,6 +453,16 @@ const tests = [
     error: [400, 'ExpectedKeyIndexToSignServiceFallback'],
   },
   {
+    args: makeArgs({key_family: -1}),
+    description: 'A key family is expected to not be negative',
+    error: [400, 'ExpectedKeyFamilyToSignServiceFallback'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A key index is expected to fit a key locator',
+    error: [400, 'ExpectedKeyIndexToSignServiceFallback'],
+  },
+  {
     args: makeArgs({lnd: undefined}),
     description: 'An LND object is expected',
     error: [400, 'ExpectedAuthenticatedLndToSignServiceFallback'],
@@ -400,6 +480,11 @@ const tests = [
   {
     args: makeArgs({script: undefined}),
     description: 'An HTLC script is expected',
+    error: [400, 'ExpectedHtlcScriptToSignServiceFallback'],
+  },
+  {
+    args: makeArgs({script: '0'}),
+    description: 'An HTLC script is expected to be whole bytes of hex',
     error: [400, 'ExpectedHtlcScriptToSignServiceFallback'],
   },
   {
@@ -502,6 +587,20 @@ const tests = [
       cleaned: range(15),
       fallbacks: manyFallbacks,
       utxos: many,
+    }),
+  },
+  {
+    args: makeArgs({
+      change_output_script: otherAddress.output_script,
+      fallbacks: mixedFallbacks,
+      utxos: mixed,
+    }),
+    description: 'Sign HTLCs spending utxos at different shared addresses',
+    expected: signingFor({
+      change_output_script: otherAddress.output_script,
+      cleaned: range(6),
+      fallbacks: mixedFallbacks,
+      utxos: mixed,
     }),
   },
   {

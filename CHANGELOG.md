@@ -1,5 +1,33 @@
 # Versions
 
+## 19.0.0
+
+- `deriveNewSharedAddress`: Add method to make a new shared address with the
+    next client key of a key family. Use a key family that is only for next
+    key derivation, a family with keys derived by index can give a used key
+- `getSwapInQuote`: Add `destination` and `in_through` to quote the swap fee
+    for a route to the paid node
+- `signSharedUtxosRefund`, `signSwapInServiceFallback`, `spendSharedUtxos`:
+    Add `key_family` and `key_index` to `utxos` for utxos at other shared
+    addresses
+- `signSwapInCoopSettlement`: Add `change_output_script` to `swaps` and
+    `key_family` and `key_index` to swap `utxos` for swaps with utxos or
+    change at other shared addresses
+- `signSwapInServiceFallback`: Add `change_output_script` for change to
+    another shared address
+- `spendSharedUtxos`: Add `change_address` to send change to another address
+- `swapInServiceFallbackTx`: Add `change_output_script`, and `output_script`
+    to `utxos` for utxos at other shared addresses
+
+### Breaking Changes
+
+- `createSwapIn`: `expiry`, `key_family`, `key_index`, `lnd`,
+    `new_key_family` and `service_public_key` are required. Swap change goes
+    to a new shared address from the next key of `new_key_family`, returned
+    as `change_address`, `change_key_family`, `change_key_index` and
+    `change_output_script`. `utxos` at other shared addresses have
+    `key_family` and `key_index`
+
 ## 18.0.0
 
 ### Breaking Changes

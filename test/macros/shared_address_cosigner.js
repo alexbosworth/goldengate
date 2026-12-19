@@ -9,6 +9,9 @@ const serviceSecret = Buffer.alloc(32, 2).toString('hex');
 
 /** Make a swap service cosigner for spends of shared address utxos
 
+  A nonce for a utxo at another shared address is made with the address, an
+  object with the client public key and root hash of that address
+
   {
     client_public_key: <Client Public Key Hex String>
     root_hash: <Shared Address Script Root Hash Hex String>
@@ -20,7 +23,7 @@ const serviceSecret = Buffer.alloc(32, 2).toString('hex');
     isComplete: ({hash, key, nonce, signature}) => <Valid Signature Bool>
     keyFor: nonce => <Key of Session With Service Public Nonce String>
     lnd: <Service Fake LND Object>
-    nonceFor: key => <Service Public Nonce Hex String>
+    nonceFor: (key, [address]) => <Service Public Nonce Hex String>
   }
 */
 module.exports = args => {
@@ -75,12 +78,14 @@ module.exports = args => {
       return verifySchnorr(hexAsBuffer(hash), outputKey, sig);
     },
     keyFor: nonce => keys[nonce],
-    nonceFor: key => {
+    nonceFor: (key, address) => {
+      const shared = address || args;
+
       const {res} = call(beginGroupSigningSession, {
         key_family: 6,
         key_index: 0,
-        public_keys: [args.client_public_key],
-        root_hash: args.root_hash,
+        public_keys: [shared.client_public_key],
+        root_hash: shared.root_hash,
       });
 
       keys[res.nonce] = key;

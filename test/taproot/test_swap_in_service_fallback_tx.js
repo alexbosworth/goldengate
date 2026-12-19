@@ -4,6 +4,10 @@ const {throws} = require('node:assert').strict;
 
 const method = require('./../../taproot/swap_in_service_fallback_tx');
 
+const changeScript = '51200303030303030303030303030303030303030303030303030303030303030303';
+const largeScript = 'ab'.repeat(4e6);
+const otherScript = '51200202020202020202020202020202020202020202020202020202020202020202';
+
 const args = {
   utxos: [
     {
@@ -62,14 +66,37 @@ const tests = [
     error: 'ExpectedUniqueUtxosForServiceFallbackTx',
   },
   {
+    args: {
+      ...args,
+      utxos: [{...args.utxos[0], output_script: args.script}],
+    },
+    description: 'A utxo output script is expected to be a taproot script',
+    error: 'ExpectedValidUtxosForServiceFallbackTx',
+  },
+  {
     args: {...args, output_script: args.script},
     description: 'A shared address output script is expected',
     error: 'ExpectedSharedAddressOutputScriptForServiceFallbackTx',
   },
   {
+    args: {...args, change_output_script: args.script},
+    description: 'A change output script is expected to be a taproot script',
+    error: 'ExpectedChangeOutputScriptForServiceFallbackTx',
+  },
+  {
     args: {...args, script: undefined},
     description: 'An HTLC script is expected',
     error: 'ExpectedHtlcScriptForServiceFallbackTx',
+  },
+  {
+    args: {...args, script: `${args.script}0`},
+    description: 'An HTLC script is expected to be whole bytes of hex',
+    error: 'ExpectedHtlcScriptForServiceFallbackTx',
+  },
+  {
+    args: {...args, script: largeScript, tokens: undefined},
+    description: 'A script of megabytes of hex is checked without failing',
+    error: 'ExpectedSwapTokensForServiceFallbackTx',
   },
   {
     args: {...args, tokens: undefined},
@@ -112,6 +139,26 @@ const tests = [
       ],
       id: 'f3a3401792dbc9233f74e90a998233a88767c066f2cf6e410d559bd1afc2b001',
       transaction: '02000000024d2028767e8f4a84412f3b058f56a9fd6078f6effb53e894f66eb34423fb8cc601000000000000000012a28ce25c41b2f69e9d45ab72dc8d0a76715042d336f8bd7eeb697b20277cb10300000000000000000235cc030000000000220020a56a674956f919bd4cfce5dda2d606881126d3e4082bfe53629119a8d0944b1868bf00000000000022512096b770d763d4c483d3e7fb98381e67a3f1ed4ca4b326327140a890b20bff22a500000000',
+    },
+  },
+  // Checked against a separate BIP 341 signature hash implementation
+  {
+    args: {
+      ...args,
+      change_output_script: changeScript,
+      utxos: [
+        args.utxos[0],
+        {...args.utxos[1], output_script: otherScript},
+      ],
+    },
+    description: 'HTLC transaction for utxos of shared addresses with change',
+    expected: {
+      hashes: [
+        '84c32b44a76a1400f2200a4beea4d893e75db4c21c0c6623819fe16266d9e26f',
+        '5d8c7ba049f0d6dfe67ae47e45575d4ef4a627f42bcedc0a863bac5ba3e0e012',
+      ],
+      id: '7d939be3709dc396faba3dac1af77248c057652633d07b2ac9028ff324e4d902',
+      transaction: '02000000024d2028767e8f4a84412f3b058f56a9fd6078f6effb53e894f66eb34423fb8cc601000000000000000012a28ce25c41b2f69e9d45ab72dc8d0a76715042d336f8bd7eeb697b20277cb10300000000000000000235cc030000000000220020a56a674956f919bd4cfce5dda2d606881126d3e4082bfe53629119a8d0944b1868bf000000000000225120030303030303030303030303030303030303030303030303030303030303030300000000',
     },
   },
   {

@@ -37,6 +37,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
 const standardFeeRate = 'standard';
@@ -157,13 +158,19 @@ test(`Shared utxos refund beaten by swap in HTLC`, async () => {
 
     // Swap all of the utxo so that the HTLC transaction has no change
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       public_key: htlcKey.public_key,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     // Sign the HTLC transactions that the service can publish
@@ -173,6 +180,7 @@ test(`Shared utxos refund beaten by swap in HTLC`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,

@@ -1,8 +1,7 @@
-const changeDustTokens = 330;
-
 /** Get the spent and change tokens of a shared address spend
 
   {
+    change_dust: <Change Output Dust Limit Tokens Number>
     fee: <Fee Tokens Without A Change Output Number>
     fee_with_change: <Fee Tokens With A Change Output Number>
     [tokens]: <Spend Tokens Number>
@@ -24,7 +23,7 @@ module.exports = args => {
   const excess = args.total - args.tokens;
 
   // Excess tokens are change when they are more than the fee and dust
-  if (excess - args.fee_with_change >= changeDustTokens) {
+  if (excess - args.fee_with_change >= args.change_dust) {
     return {change: excess - args.fee_with_change, spend: args.tokens};
   }
 

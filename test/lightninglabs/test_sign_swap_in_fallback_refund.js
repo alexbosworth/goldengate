@@ -160,6 +160,16 @@ const tests = [
     error: [400, 'ExpectedKeyIndexForSwapInFallbackRefund'],
   },
   {
+    args: makeArgs({key_family: -1}),
+    description: 'A key family is expected to not be negative',
+    error: [400, 'ExpectedKeyFamilyForSwapInFallbackRefund'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A key index is expected to fit a key locator',
+    error: [400, 'ExpectedKeyIndexForSwapInFallbackRefund'],
+  },
+  {
     args: makeArgs({lnd: undefined}),
     description: 'An LND object is expected',
     error: [400, 'ExpectedAuthenticatedLndForSwapInFallbackRefund'],

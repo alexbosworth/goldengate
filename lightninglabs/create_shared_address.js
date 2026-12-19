@@ -11,7 +11,7 @@ const deriveSharedAddress = require('./derive_shared_address');
 const asKey = n => Buffer.from(n.toString('base64'), 'base64');
 const bufferAsHex = buffer => buffer.toString('hex');
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
-const isHex = n => !!n && /^[0-9A-F]*$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]+$/i.test(n);
 const {isInteger} = Number;
 const paymentRequiredError = 'payment required';
 

@@ -59,6 +59,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const shortCltvDelta = 10;
 const size = 2;
@@ -173,12 +174,18 @@ test(`Cancel swap in`, async () => {
 
     await rejects(
       createSwapIn({
+        expiry,
         metadata,
         service,
         utxos,
         fee: swapFee,
+        key_family: family,
+        key_index: clientKey.index,
+        lnd: client.lnd,
         max_timeout_height: height.current_block_height + shortCltvDelta,
+        new_key_family: newKeyFamily,
         request: refusedInvoice.request,
+        service_public_key: address.service_public_key,
       }),
       [503, 'ExpectedLowerHtlcTimeoutForSwapIn'],
       'A swap with an HTLC timeout that is too late is refused'
@@ -200,12 +207,18 @@ test(`Cancel swap in`, async () => {
 
       await rejects(
         createSwapIn({
+          expiry,
           metadata,
           service,
           utxos,
           fee: swapFee,
+          key_family: family,
+          key_index: clientKey.index,
+          lnd: client.lnd,
           max_timeout_height: height.current_block_height + maxCltvDelta,
+          new_key_family: newKeyFamily,
           request: badInvoice.request,
+          service_public_key: address.service_public_key,
         }),
         error,
         message
@@ -226,12 +239,18 @@ test(`Cancel swap in`, async () => {
     });
 
     const canceled = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: canceledInvoice.request,
+      service_public_key: address.service_public_key,
     });
 
     await cancelSwapIn({metadata, service, id: canceled.id});
@@ -248,6 +267,7 @@ test(`Cancel swap in`, async () => {
         network,
         service,
         utxos,
+        change_output_script: canceled.change_output_script,
         fallbacks: canceled.fallbacks,
         id: canceled.id,
         key_family: family,
@@ -268,12 +288,18 @@ test(`Cancel swap in`, async () => {
     });
 
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     await signSwapInServiceFallback({
@@ -282,6 +308,7 @@ test(`Cancel swap in`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,

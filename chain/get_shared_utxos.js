@@ -19,7 +19,7 @@ const headerBytesHexCount = 80 * 2;
 const {isArray} = Array;
 const isConfirmed = n => n.confirmation_height !== undefined;
 const isFunded = n => n.tokens !== 0;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const isHeight = n => Number.isInteger(n) && n >= 0;
 const {max} = Math;
 

@@ -15,7 +15,7 @@ const {names} = require('./../conf/networks');
 const compressedPublicKeyHexLength = 66;
 const encodeNumber = number => encodeScriptNumber({number}).encoded;
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
-const isHex = n => /^[0-9A-F]*$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]*$/i.test(n);
 const {isInteger} = Number;
 const maxCsvBlocks = 0xffff;
 const maxSmallInteger = 16;

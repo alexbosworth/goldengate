@@ -38,6 +38,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
 const sumOf = utxos => utxos.reduce((sum, n) => sum + n.tokens, 0);
@@ -133,12 +134,18 @@ test(`Swap in risk rejected`, async () => {
 
     // Swap in the unconfirmed utxos
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: start.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     await signSwapInServiceFallback({
@@ -147,6 +154,7 @@ test(`Swap in risk rejected`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,

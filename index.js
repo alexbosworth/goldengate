@@ -10,6 +10,7 @@ const {createSharedAddress} = require('./lightninglabs');
 const {createSwapIn} = require('./lightninglabs');
 const {createSwapOut} = require('./lightninglabs');
 const {deferSwapInCoopSettlement} = require('./lightninglabs');
+const {deriveNewSharedAddress} = require('./lightninglabs');
 const {findDeposit} = require('./chain');
 const {findSecret} = require('./blockstream');
 const {genericSwapAuth} = require('./service');
@@ -62,6 +63,7 @@ module.exports = {
   createSwapIn,
   createSwapOut,
   deferSwapInCoopSettlement,
+  deriveNewSharedAddress,
   findDeposit,
   findSecret,
   genericSwapAuth,

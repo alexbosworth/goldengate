@@ -1,9 +1,9 @@
 const asyncAuto = require('async/auto');
 const asyncify = require('async/asyncify');
 const asyncMapLimit = require('async/mapLimit');
-const {getPublicKey} = require('ln-service');
 const {returnResult} = require('asyncjs-util');
 
+const getSharedAddressKeys = require('./get_shared_address_keys');
 const partialSignSharedAddress = require('./partial_sign_shared_address');
 const {sharedAddressScript} = require('./../script');
 const {swapInFallbacks} = require('./conf/swap_service');
@@ -12,10 +12,12 @@ const {swapInServiceFallbackTx} = require('./../taproot');
 const flatten = arr => [].concat(...arr);
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const {isArray} = Array;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
-const isHex = n => !!n && !(n.length % 2) && /^[0-9A-F]*$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]+$/i.test(n);
 const {isInteger} = Number;
-const isNonce = n => !!n && /^[0-9A-F]{132}$/i.test(n);
+const isLocator = n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
+const isNonce = n => typeof n === 'string' && /^[0-9A-F]{132}$/i.test(n);
+const isP2tr = n => typeof n === 'string' && /^5120[0-9A-F]{64}$/i.test(n);
 const {isSafeInteger} = Number;
 const signInputsLimit = 8;
 
@@ -23,12 +25,17 @@ const signInputsLimit = 8;
 
   Once signed the service can publish a fallback HTLC, watch it until paid
 
+  A utxo without a key family or key index is at the default shared address
+
   {
     utxos: [{
+      [key_family]: <Utxo Shared Address Client Key Family Number>
+      [key_index]: <Utxo Shared Address Client Key Index Number>
       tokens: <Utxo Tokens Number>
       transaction_id: <Utxo Transaction Id Hex String>
       transaction_vout: <Utxo Transaction Output Index Number>
     }]
+    [change_output_script]: <Change Shared Address Output Script Hex String>
     expiry: <Shared Address Expiry Blocks Count Number>
     fallbacks: [{
       fee_tokens_per_kw: <Fee Tokens Per Thousand Weight Units Number>
@@ -63,6 +70,29 @@ module.exports = (args, cbk) => {
       validate: cbk => {
         if (!isArray(args.utxos) || !args.utxos.length) {
           return cbk([400, 'ExpectedUtxosToSignServiceFallback']);
+        }
+
+        // A utxo can have its own shared address key
+        const isKeyLocator = utxo => {
+          if (!utxo) {
+            return false;
+          }
+
+          if (utxo.key_family !== undefined && !isLocator(utxo.key_family)) {
+            return false;
+          }
+
+          return utxo.key_index === undefined || isLocator(utxo.key_index);
+        };
+
+        if (!args.utxos.every(isKeyLocator)) {
+          return cbk([400, 'ExpectedValidUtxoKeysToSignServiceFallback']);
+        }
+
+        const changeScript = args.change_output_script;
+
+        if (changeScript !== undefined && !isP2tr(changeScript)) {
+          return cbk([400, 'ExpectedChangeScriptToSignServiceFallback']);
         }
 
         if (!isInteger(args.expiry)) {
@@ -106,11 +136,11 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedSwapHashToSignServiceFallback']);
         }
 
-        if (!isInteger(args.key_family)) {
+        if (!isLocator(args.key_family)) {
           return cbk([400, 'ExpectedKeyFamilyToSignServiceFallback']);
         }
 
-        if (!isInteger(args.key_index)) {
+        if (!isLocator(args.key_index)) {
           return cbk([400, 'ExpectedKeyIndexToSignServiceFallback']);
         }
 
@@ -126,7 +156,7 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedNetworkNameToSignServiceFallback']);
         }
 
-        if (!isHex(args.script)) {
+        if (!isHex(args.script) || !!(args.script.length % 2)) {
           return cbk([400, 'ExpectedHtlcScriptToSignServiceFallback']);
         }
 
@@ -145,30 +175,33 @@ module.exports = (args, cbk) => {
         return cbk();
       },
 
-      // Get the shared address client public key
-      getKey: ['validate', ({}, cbk) => {
-        return getPublicKey({
-          family: args.key_family,
-          index: args.key_index,
+      // Get the shared address client public keys of the utxos
+      getKeys: ['validate', ({}, cbk) => {
+        return getSharedAddressKeys({
+          key_family: args.key_family,
+          key_index: args.key_index,
           lnd: args.lnd,
+          utxos: args.utxos,
         },
         cbk);
       }],
 
-      // Derive the shared address that the utxos were sent to
-      address: ['getKey', asyncify(({getKey}) => {
-        try {
-          const address = sharedAddressScript({
-            client_public_key: getKey.public_key,
-            expiry: args.expiry,
-            network: args.network,
-            server_public_key: args.service_public_key,
-          });
+      // Derive the shared addresses that the utxos were sent to
+      address: ['getKeys', asyncify(({getKeys}) => {
+        // Derive the shared address of a client key
+        const derive = key => sharedAddressScript({
+          client_public_key: key,
+          expiry: args.expiry,
+          network: args.network,
+          server_public_key: args.service_public_key,
+        });
 
-          return {
-            output_script: address.output_script,
-            root_hash: address.root_hash,
-          };
+        try {
+          const address = derive(getKeys.public_key);
+
+          const utxos = getKeys.utxos.map(n => derive(n.public_key));
+
+          return {utxos, output_script: address.output_script};
         } catch (err) {
           throw [400, 'FailedToDeriveSharedAddressToSignFallback', {err}];
         }
@@ -176,9 +209,18 @@ module.exports = (args, cbk) => {
 
       // Build the unsigned HTLC transactions for every fee rate
       unsigned: ['address', asyncify(({address}) => {
+        // Every utxo spends its own shared address
+        const utxos = args.utxos.map((utxo, i) => ({
+          output_script: address.utxos[i].output_script,
+          tokens: utxo.tokens,
+          transaction_id: utxo.transaction_id,
+          transaction_vout: utxo.transaction_vout,
+        }));
+
         // Make the unsigned HTLC transaction for an HTLC fee rate
         const makeTx = fallback => swapInServiceFallbackTx({
-          utxos: args.utxos,
+          utxos,
+          change_output_script: args.change_output_script,
           fee_tokens_per_kw: fallback.fee_tokens_per_kw,
           output_script: address.output_script,
           script: args.script,
@@ -196,22 +238,35 @@ module.exports = (args, cbk) => {
       inputs: ['unsigned', ({unsigned}, cbk) => {
         const hashes = flatten(unsigned.map(tx => tx.hashes));
         const nonces = flatten(args.fallbacks.map(n => n.nonces));
+        const utxosCount = args.utxos.length;
 
-        return cbk(null, hashes.map((hash, i) => ({hash, nonce: nonces[i]})));
+        return cbk(null, hashes.map((hash, i) => ({
+          hash,
+          nonce: nonces[i],
+          vin: i % utxosCount,
+        })));
       }],
 
       // Partially sign the utxo inputs of every HTLC transaction
-      sign: ['address', 'inputs', ({address, inputs}, cbk) => {
+      sign: [
+        'address',
+        'getKeys',
+        'inputs',
+        ({address, getKeys, inputs}, cbk) =>
+      {
         // Inputs are signed in parallel to push the signatures in time
-        return asyncMapLimit(inputs, signInputsLimit, ({hash, nonce}, cbk) => {
+        return asyncMapLimit(inputs, signInputsLimit, (input, cbk) => {
+          const key = getKeys.utxos[input.vin];
+          const utxo = address.utxos[input.vin];
+
           return partialSignSharedAddress({
-            hash,
-            nonce,
-            key_family: args.key_family,
-            key_index: args.key_index,
+            hash: input.hash,
+            key_family: key.key_family,
+            key_index: key.key_index,
             lnd: args.lnd,
-            output_script: address.output_script,
-            root_hash: address.root_hash,
+            nonce: input.nonce,
+            output_script: utxo.output_script,
+            root_hash: utxo.root_hash,
             service_public_key: args.service_public_key,
           },
           cbk);

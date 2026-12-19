@@ -10,6 +10,7 @@ const {signSharedUtxosRefund} = require('./../../');
 
 const bufferAsHex = buffer => Buffer.from(buffer).toString('hex');
 const clientSecret = Buffer.alloc(32, 1).toString('hex');
+const otherSecret = Buffer.alloc(32, 3).toString('hex');
 const sweepAddress = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
 
 const utxos = [
@@ -43,10 +44,22 @@ const refundLater = {
   transaction: '020000000001029a4585773ce2ccd7a585c331d60a60d1e3b7d28cbb2ede3bc55445342f12f54b01000000004038000086d9576498ea764b49243efeb05df625010438c6a55d5b578de4ff00c9b4c1db030000000040380000015e92040000000000160014751e76e8199196d454941c45d1b3a323f1433bd603408cb164b7d33cd800ae9358638a726cbc0ed31522ed3f33739d5566eba0a9bc9f7d3bc7c39c0be3104dd0b5c960b917e0df69afb813dfcef0112a073f2433306b26201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fad024038b221c099a9da2f1aa3e4403438bfea7c2bc1ea9956469297f4f931c2531c24c38d599403408780188a49d91981a903e12bda6fc4fad855f7435781608161b4367297ac837fad46f0af14f981dc298a61eb17324ca8710a6b872ad0c3da9489f2026aaa49b026201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fad024038b221c099a9da2f1aa3e4403438bfea7c2bc1ea9956469297f4f931c2531c24c38d599400350c00',
 };
 
-// A fake LND with the client key of the shared address
+// A refund where the second utxo is at another shared address, also checked
+const mixedRefund = {
+  id: '338db30954c74bc56d7067284c1b377a65ba6dc44b81afb3b09063f27dd07f7a',
+  transaction: '020000000001029a4585773ce2ccd7a585c331d60a60d1e3b7d28cbb2ede3bc55445342f12f54b01000000004038000086d9576498ea764b49243efeb05df625010438c6a55d5b578de4ff00c9b4c1db030000000040380000015e92040000000000160014751e76e8199196d454941c45d1b3a323f1433bd603409d996a012a008d73d18263e2b43977db50958880cb363872dbf5f3a064d19e71e10d771cbf0c2d4cf76611723b84046e3fcf54b2793c534e82e5e3d23dcecb6d26201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fad024038b221c099a9da2f1aa3e4403438bfea7c2bc1ea9956469297f4f931c2531c24c38d59940340e5761b054868fd917e54ea1d7866bfb2d2d24b9619419e51a625dc25e72ce54ab3c9d9ca34bdf1d9c50ce8268153349d3b6a610d8ea431b5a2ade1be571ff36d2620531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337ad024038b221c1dda62686dd4ba8ef83e860f537048053f67e24e32ec33afab8857f3d2f7d1f4c00000000',
+};
+
+// Utxos where the second utxo is at another shared address
+const mixed = [utxos[0], {...utxos[1], key_family: 42061, key_index: 2}];
+
+// A fake LND with the client keys of the shared addresses
 const clientLnd = args => makeLnd({
   failures: args.failures,
-  keys: [{family: 42060, index: 7, secret: clientSecret}],
+  keys: [
+    {family: 42060, index: 7, secret: clientSecret},
+    {family: 42061, index: 2, secret: otherSecret},
+  ],
 });
 
 // A fake LND that gives signatures that LND would not give
@@ -133,6 +146,16 @@ const tests = [
     error: [400, 'UnexpectedDuplicateSharedUtxoToRefund'],
   },
   {
+    args: makeArgs({utxos: [{...utxos[0], key_family: '1'}]}),
+    description: 'Utxo key families are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysForSharedUtxosRefund'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxos[0], key_index: '1'}]}),
+    description: 'Utxo key indexes are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysForSharedUtxosRefund'],
+  },
+  {
     args: makeArgs({expiry: undefined}),
     description: 'A shared address expiry is expected',
     error: [400, 'ExpectedExpiryForSharedUtxosRefund'],
@@ -150,6 +173,16 @@ const tests = [
   {
     args: makeArgs({key_index: undefined}),
     description: 'A key index is expected',
+    error: [400, 'ExpectedKeyIndexForSharedUtxosRefund'],
+  },
+  {
+    args: makeArgs({key_family: -1}),
+    description: 'A key family is expected to not be negative',
+    error: [400, 'ExpectedKeyFamilyForSharedUtxosRefund'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A key index is expected to fit a key locator',
     error: [400, 'ExpectedKeyIndexForSharedUtxosRefund'],
   },
   {
@@ -259,6 +292,11 @@ const tests = [
     args: makeArgs({fee_tokens_per_vbyte: 1.5}),
     description: 'A fractional fee rate is rounded up to the whole fee',
     expected: refundRoundedFee,
+  },
+  {
+    args: makeArgs({utxos: mixed}),
+    description: 'Refund expired utxos of different shared addresses',
+    expected: mixedRefund,
   },
 ];
 

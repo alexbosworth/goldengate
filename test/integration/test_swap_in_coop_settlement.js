@@ -30,6 +30,7 @@ const {encodeTransaction} = require('./../../transactions');
 const {sharedAddressScript} = require('./../../');
 const {signSwapInCoopSettlement} = require('./../../');
 const {waitForSameChainTip} = require('./../macros');
+const {waitForSettledInvoice} = require('./../macros');
 
 const bufferAsHex = buffer => buffer.toString('hex');
 const expiry = 14400;
@@ -200,6 +201,9 @@ test(`Sign swap in sweep`, async () => {
     await asyncRetry({interval, times}, async () => {
       return await pay({lnd: server.lnd, request: invoice.request});
     });
+
+    // The payment can be reclaimed until it is settled
+    await waitForSettledInvoice({id: invoice.id, lnd: client.lnd});
 
     // The server makes a sweep that pays itself some of the client change
     const shortchanged = createPsbt({

@@ -30,6 +30,7 @@ const {signSwapInServiceFallback} = require('./../../');
 const {staticAddressSwapServer} = require('./../macros');
 const {subscribeToSwapInStatus} = require('./../../');
 const {waitForSameChainTip} = require('./../macros');
+const {waitForSettledInvoice} = require('./../macros');
 
 const cltvDelta = 50;
 const expiry = 14400;
@@ -41,6 +42,7 @@ const macaroon = Buffer.from('macaroon').toString('base64');
 const maturity = 100;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
 const standardFeeRate = 'standard';
@@ -173,11 +175,17 @@ test(`Swap in all utxos`, async () => {
     const htlcHeight = await getHeight({lnd: client.lnd});
 
     const htlcSwap = await createSwapIn({
+      expiry,
       metadata,
       service,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: htlcHeight.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: htlcInvoice.request,
+      service_public_key: address.service_public_key,
       utxos: htlcUtxos,
     });
 
@@ -193,6 +201,7 @@ test(`Swap in all utxos`, async () => {
       metadata,
       network,
       service,
+      change_output_script: htlcSwap.change_output_script,
       fallbacks: htlcSwap.fallbacks,
       id: htlcSwap.id,
       key_family: family,
@@ -290,11 +299,17 @@ test(`Swap in all utxos`, async () => {
     const height = await getHeight({lnd: client.lnd});
 
     const sweepSwap = await createSwapIn({
+      expiry,
       metadata,
       service,
       fee: swapFee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: sweepInvoice.request,
+      service_public_key: address.service_public_key,
       utxos: sweepUtxos,
     });
 
@@ -303,6 +318,7 @@ test(`Swap in all utxos`, async () => {
       metadata,
       network,
       service,
+      change_output_script: sweepSwap.change_output_script,
       fallbacks: sweepSwap.fallbacks,
       id: sweepSwap.id,
       key_family: family,
@@ -328,6 +344,9 @@ test(`Swap in all utxos`, async () => {
     await asyncRetry({interval, times}, async () => {
       return await pay({lnd: server.lnd, request: sweepInvoice.request});
     });
+
+    // The payment can be reclaimed until it is settled
+    await waitForSettledInvoice({id: sweepSwap.id, lnd: client.lnd});
 
     // The swap that the client cosigns the sweep of
     const swept = {

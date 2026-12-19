@@ -4,7 +4,6 @@ const asyncify = require('async/asyncify');
 const asyncMapSeries = require('async/mapSeries');
 const {createPsbt} = require('psbt');
 const {extendPsbt} = require('psbt');
-const {getPublicKey} = require('ln-service');
 const {idForTransaction} = require('@alexbosworth/blockchain');
 const {outputScriptForAddress} = require('@alexbosworth/blockchain');
 const {returnResult} = require('asyncjs-util');
@@ -12,9 +11,11 @@ const {sizeOfTransaction} = require('@alexbosworth/blockchain');
 const {v1HashToSign} = require('p2tr');
 
 const beginSession = require('./begin_spend_session');
+const {dustLimitForScript} = require('./../transactions');
 const {encodeTransaction} = require('./../transactions');
 const endSessions = require('./end_spend_sessions');
 const finishSession = require('./finish_spend_session');
+const getSharedAddressKeys = require('./get_shared_address_keys');
 const {names} = require('./../conf/networks');
 const {sharedAddressScript} = require('./../script');
 const spendAmounts = require('./spend_amounts');
@@ -22,14 +23,14 @@ const spendAmounts = require('./spend_amounts');
 const asTx = components => encodeTransaction(components).transaction;
 const bufferAsHex = buffer => buffer.toString('hex');
 const {ceil} = Math;
-const dustTokens = 546;
 const emptyScript = '';
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const {isArray} = Array;
 const {isBuffer} = Buffer;
 const isFeeRate = n => Number.isFinite(n) && n > 0;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const {isInteger} = Number;
+const isLocator = n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
 const isNonce = n => Buffer.isBuffer(n) && n.length === 66;
 const {isSafeInteger} = Number;
 const isSig = n => Buffer.isBuffer(n) && n.length === 32;
@@ -47,14 +48,20 @@ const txVersion = 2;
 
 /** Spend shared address utxos with the swap service
 
-  With `tokens`, the remaining tokens go back to the shared address as change
+  With `tokens`, the remaining tokens go back to the shared address as change,
+  or to `change_address` when it is passed
+
+  A utxo without a key family or key index is at the default shared address
 
   {
     utxos: [{
+      [key_family]: <Utxo Shared Address Client Key Family Number>
+      [key_index]: <Utxo Shared Address Client Key Index Number>
       tokens: <Utxo Tokens Number>
       transaction_id: <Utxo Transaction Id Hex String>
       transaction_vout: <Utxo Transaction Output Index Number>
     }]
+    [change_address]: <Send Change Tokens to Address String>
     expiry: <Shared Address Expiry Blocks Count Number>
     fee_tokens_per_vbyte: <Fee Tokens Per Virtual Byte Number>
     key_family: <Shared Address Client Key Family Number>
@@ -102,6 +109,19 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedValidUtxosForSharedUtxosSpend']);
         }
 
+        // A utxo can have its own shared address key
+        const isKeyLocator = utxo => {
+          if (utxo.key_family !== undefined && !isLocator(utxo.key_family)) {
+            return false;
+          }
+
+          return utxo.key_index === undefined || isLocator(utxo.key_index);
+        };
+
+        if (!args.utxos.every(isKeyLocator)) {
+          return cbk([400, 'ExpectedValidUtxoKeysForSharedUtxosSpend']);
+        }
+
         if (sumOf(args.utxos) > maxTokens) {
           return cbk([400, 'ExpectedValidUtxosForSharedUtxosSpend']);
         }
@@ -121,11 +141,11 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedFeeRateForSharedUtxosSpend']);
         }
 
-        if (!isInteger(args.key_family)) {
+        if (!isLocator(args.key_family)) {
           return cbk([400, 'ExpectedKeyFamilyForSharedUtxosSpend']);
         }
 
-        if (!isInteger(args.key_index)) {
+        if (!isLocator(args.key_index)) {
           return cbk([400, 'ExpectedKeyIndexForSharedUtxosSpend']);
         }
 
@@ -162,15 +182,35 @@ module.exports = (args, cbk) => {
         return cbk();
       },
 
-      // Get the shared address client public key
-      getKey: ['validate', ({}, cbk) => {
-        return getPublicKey({
-          family: args.key_family,
-          index: args.key_index,
+      // Get the shared address client public keys of the utxos
+      getKeys: ['validate', ({}, cbk) => {
+        return getSharedAddressKeys({
+          key_family: args.key_family,
+          key_index: args.key_index,
           lnd: args.lnd,
+          utxos: args.utxos,
         },
         cbk);
       }],
+
+      // Get the output script that change is sent to, when there is one
+      changeScript: ['validate', asyncify(({}) => {
+        // Exit early when change goes back to the shared address
+        if (args.change_address === undefined) {
+          return null;
+        }
+
+        try {
+          const {script} = outputScriptForAddress({
+            address: args.change_address,
+            network: args.network,
+          });
+
+          return script;
+        } catch (err) {
+          throw [400, 'ExpectedValidChangeAddressForSharedUtxosSpend'];
+        }
+      })],
 
       // Get the output script that the utxos are spent to
       sweepScript: ['validate', asyncify(({}) => {
@@ -186,27 +226,49 @@ module.exports = (args, cbk) => {
         }
       })],
 
-      // Derive the shared address that the utxos were sent to
-      address: ['getKey', asyncify(({getKey}) => {
-        try {
-          const address = sharedAddressScript({
-            client_public_key: getKey.public_key,
-            expiry: args.expiry,
-            network: args.network,
-            server_public_key: args.service_public_key,
-          });
+      // Derive the shared addresses that the utxos were sent to
+      derived: ['getKeys', asyncify(({getKeys}) => {
+        // Derive the shared address of a client key
+        const derive = key => sharedAddressScript({
+          client_public_key: key,
+          expiry: args.expiry,
+          network: args.network,
+          server_public_key: args.service_public_key,
+        });
 
-          return {
-            output_script: address.output_script,
-            root_hash: address.root_hash,
-          };
+        try {
+          const address = derive(getKeys.public_key);
+
+          const utxos = getKeys.utxos.map(n => derive(n.public_key));
+
+          return {utxos, output_script: address.output_script};
         } catch (err) {
           throw [400, 'FailedToDeriveSharedAddressToSpend', {err}];
         }
       })],
 
+      // The shared address and key of every utxo
+      address: ['derived', 'getKeys', ({derived, getKeys}, cbk) => {
+        return cbk(null, {
+          output_script: derived.output_script,
+          utxos: derived.utxos.map((utxo, i) => ({
+            key_family: getKeys.utxos[i].key_family,
+            key_index: getKeys.utxos[i].key_index,
+            output_script: utxo.output_script,
+            public_key: getKeys.utxos[i].public_key,
+            root_hash: utxo.root_hash,
+          })),
+        });
+      }],
+
       // Make the unsigned spend transaction
-      unsigned: ['address', 'sweepScript', ({address, sweepScript}, cbk) => {
+      unsigned: [
+        'address',
+        'changeScript',
+        'sweepScript',
+        ({address, changeScript, sweepScript}, cbk) =>
+      {
+        const changeTo = changeScript || address.output_script;
         const total = sumOf(args.utxos);
 
         // Utxos are spent in the order they are given
@@ -236,13 +298,14 @@ module.exports = (args, cbk) => {
           return ceil(args.fee_tokens_per_vbyte * vsize);
         };
 
-        const changeOutput = {script: address.output_script, tokens: total};
+        const changeOutput = {script: changeTo, tokens: total};
         const sweepOutput = {script: sweepScript, tokens: total};
 
         const fee = feeFor([sweepOutput]);
 
         const amounts = spendAmounts({
           fee,
+          change_dust: dustLimitForScript({script: changeTo}).tokens,
           fee_with_change: feeFor([sweepOutput, changeOutput]),
           tokens: args.tokens,
           total,
@@ -252,7 +315,10 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedMoreUtxosToPayForSharedUtxosSpend']);
         }
 
-        if (amounts.spend <= dustTokens) {
+        const dust = dustLimitForScript({script: sweepScript}).tokens;
+
+        // The spend output has to be relayed, so it cannot be dust
+        if (amounts.spend < dust) {
           return cbk([400, 'ExpectedMoreTokensToSpendSharedUtxos', {fee}]);
         }
 
@@ -263,12 +329,9 @@ module.exports = (args, cbk) => {
 
         const outputs = [{script: sweepScript, tokens: amounts.spend}];
 
-        // Change goes back to the shared address
+        // Change goes back to the shared address or to the change address
         if (!!amounts.change) {
-          outputs.push({
-            script: address.output_script,
-            tokens: amounts.change,
-          });
+          outputs.push({script: changeTo, tokens: amounts.change});
         }
 
         const transaction = asTx({
@@ -278,8 +341,9 @@ module.exports = (args, cbk) => {
           version: txVersion,
         });
 
-        const spends = args.utxos.map(utxo => ({
-          script: address.output_script,
+        // Every utxo spends its own shared address
+        const spends = args.utxos.map((utxo, i) => ({
+          script: address.utxos[i].output_script,
           tokens: utxo.tokens,
         }));
 
@@ -328,14 +392,14 @@ module.exports = (args, cbk) => {
         // Started sessions are tracked so that they can be ended on failure
         const sessions = [];
 
-        return asyncEachSeries(args.utxos, ({}, cbk) => {
+        return asyncEachSeries(address.utxos, (utxo, cbk) => {
           return beginSession({
             sessions,
-            key_family: args.key_family,
-            key_index: args.key_index,
+            key_family: utxo.key_family,
+            key_index: utxo.key_index,
             lnd: args.lnd,
-            output_script: address.output_script,
-            root_hash: address.root_hash,
+            output_script: utxo.output_script,
+            root_hash: utxo.root_hash,
             service_public_key: args.service_public_key,
           },
           cbk);
@@ -351,7 +415,12 @@ module.exports = (args, cbk) => {
       }],
 
       // Ask the swap service to sign the spend
-      request: ['sessions', 'unsigned', ({sessions, unsigned}, cbk) => {
+      request: [
+        'address',
+        'sessions',
+        'unsigned',
+        ({address, sessions, unsigned}, cbk) =>
+      {
         // The open signing sessions are ended when the request fails
         const fail = (...error) => {
           return endSessions({sessions, lnd: args.lnd}, () => cbk(error));
@@ -367,7 +436,19 @@ module.exports = (args, cbk) => {
         },
         {});
 
+        // The service checks the shared address of every utxo
+        const descriptors = utxoKeys.reduce((sum, key, i) => {
+          sum[key] = {
+            pk_script: hexAsBuffer(address.utxos[i].output_script),
+            pubkey: hexAsBuffer(address.utxos[i].public_key),
+          };
+
+          return sum;
+        },
+        {});
+
         return args.service.serverPsbtWithdrawDeposits({
+          deposit_to_client_pubkeys: descriptors,
           deposit_to_nonces: nonces,
           withdrawal_psbt: hexAsBuffer(unsigned.psbt),
         },

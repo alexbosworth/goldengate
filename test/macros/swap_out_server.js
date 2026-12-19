@@ -126,8 +126,8 @@ module.exports = async args => {
     return await asyncEachSeries([fund.id, prepay.id], async invoiceId => {
       const invoice = await getInvoice({id: invoiceId, lnd: args.lnd});
 
-      // Exit early when the payment is already settled
-      if (invoice.is_confirmed) {
+      // Exit early when the payment is settled, or is settling with its secret
+      if (invoice.is_confirmed || invoice.is_confirming) {
         return;
       }
 

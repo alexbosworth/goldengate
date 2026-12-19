@@ -5,20 +5,26 @@ const test = require('node:test');
 const {createSignedRequest} = require('ln-service');
 const {createUnsignedRequest} = require('ln-service');
 const {isPointCompressed} = require('tiny-secp256k1');
+const {makeLnd} = require('mock-lnd');
 const {pointFromScalar} = require('tiny-secp256k1');
 const {sign} = require('tiny-secp256k1');
 
 const {addressForScript} = require('./../../script');
 const {createSwapIn} = require('./../../');
+const {sharedAddressScript} = require('./../../script');
 const {swapScriptV2} = require('./../../script');
 
+const bufferAsHex = buffer => Buffer.from(buffer).toString('hex');
 const clientKey = '031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f';
+const expiry = 14400;
 const id = '0001020304050607080900010203040506070809000102030405060708090102';
+const invoiceDestination = '03e7156ae33b0a208d0744199163177e909e80176e55d97a2f221ede0f934dd9ad';
 const metadata = {get: () => []};
 const nonce = Buffer.alloc(66, 2);
 const request = 'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp';
 const serverKey = '024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766';
 const timeout = 900;
+const utxoKey = Buffer.alloc(32, 1).toString('hex');
 
 // The private key of the client key
 const privateKey = Buffer.alloc(32, 1).toString('hex');
@@ -37,6 +43,54 @@ const {script} = swapScriptV2({
 });
 
 const {address} = addressForScript({script, network: 'btc'});
+
+// The private keys of the next new client key and of another address key
+const changeSecret = Buffer.alloc(32, 5);
+const otherSecret = Buffer.alloc(32, 3);
+
+const changeKey = bufferAsHex(pointFromScalar(changeSecret, true));
+const otherKey = bufferAsHex(pointFromScalar(otherSecret, true));
+
+// The shared address of a client key
+const sharedAddressOf = key => sharedAddressScript({
+  expiry,
+  client_public_key: key,
+  network: 'btc',
+  server_public_key: serverKey,
+});
+
+// The address descriptor of the shared address of a client key
+const descriptorOf = key => ({
+  pk_script: sharedAddressOf(key).output_script,
+  pubkey: key,
+});
+
+// The outpoint of the utxo
+const utxoOutpoint = `${utxo.transaction_id}:${utxo.transaction_vout}`;
+
+// The address descriptors of a swap of the utxo at the registered address
+const descriptors = {[utxoOutpoint]: descriptorOf(clientKey)};
+
+// A utxo at another shared address
+const otherUtxo = {...utxo, key_family: 42061, key_index: 2};
+
+// The new shared address that swap change goes to
+const changeAddress = sharedAddressOf(changeKey);
+
+// The change output that sends swap change to the new shared address
+const changeOutput = {
+  amount: '49000',
+  static_address: descriptorOf(changeKey),
+};
+
+// A fake LND with the registered key, another key and the next new key
+const clientLnd = () => makeLnd({
+  keys: [
+    {family: 42060, index: 7, secret: utxoKey},
+    {family: 42061, index: 0, secret: bufferAsHex(changeSecret)},
+    {family: 42061, index: 2, secret: bufferAsHex(otherSecret)},
+  ],
+});
 
 // Make a signed payment request on a network
 const makeRequest = ({network, tokens}) => {
@@ -81,6 +135,38 @@ const makeResponse = overrides => {
   return res;
 };
 
+// A shared address descriptor with a hex key and script
+const asHexDescriptor = descriptor => ({
+  pk_script: descriptor.pk_script.toString('hex'),
+  pubkey: descriptor.pubkey.toString('hex'),
+});
+
+// Shared address descriptors of utxos with hex keys and scripts
+const asHexDescriptors = descriptors => {
+  if (!descriptors) {
+    return undefined;
+  }
+
+  return Object.keys(descriptors).reduce((sum, key) => {
+    sum[key] = asHexDescriptor(descriptors[key]);
+
+    return sum;
+  },
+  {});
+};
+
+// A change output with a hex shared address descriptor
+const asHexChange = change => {
+  if (!change) {
+    return undefined;
+  }
+
+  return {
+    amount: change.amount,
+    static_address: asHexDescriptor(change.static_address),
+  };
+};
+
 // A fake swap service that checks swap requests and keeps swap cancels
 const makeService = ({cancelErr, expected, res}) => {
   const cancels = [];
@@ -105,7 +191,9 @@ const makeService = ({cancelErr, expected, res}) => {
 
       const expectedRequest = {
         amount: undefined,
+        change_output: undefined,
         deposit_outpoints: [outpoint],
+        deposit_to_client_pubkeys: descriptors,
         fast: undefined,
         htlc_client_pub_key: clientKey,
         last_hop: undefined,
@@ -122,7 +210,11 @@ const makeService = ({cancelErr, expected, res}) => {
 
       const got = {
         amount: args.amount,
+        change_output: asHexChange(args.change_output),
         deposit_outpoints: args.deposit_outpoints,
+        deposit_to_client_pubkeys: asHexDescriptors(
+          args.deposit_to_client_pubkeys
+        ),
         fast: args.fast,
         htlc_client_pub_key: args.htlc_client_pub_key.toString('hex'),
         last_hop: !args.last_hop ? undefined : args.last_hop.toString('hex'),
@@ -150,13 +242,19 @@ const makeService = ({cancelErr, expected, res}) => {
 
 const makeArgs = overrides => {
   const args = {
+    expiry,
     metadata,
     request,
     utxos: [utxo],
     fee: 1000,
+    key_family: 42060,
+    key_index: 7,
+    lnd: clientLnd(),
     max_timeout_height: timeout,
+    new_key_family: 42061,
     public_key: clientKey,
     service: makeService({}),
+    service_public_key: serverKey,
   };
 
   Object.keys(overrides).forEach(k => args[k] = overrides[k]);
@@ -169,25 +267,29 @@ const withResponse = changes => {
   return makeArgs({service: makeService({res: makeResponse(changes)})});
 };
 
-// A callback that throws, it is not expected to be called again with an error
-const throwingCallback = () => {
+// Create a swap in with a callback, which is called once
+const swapWithCallback = args => new Promise(resolve => {
   const calls = [];
 
-  return err => {
-    calls.push(err);
+  return createSwapIn(args, (err, res) => {
+    calls.push({err, res});
 
-    if (calls.length > 1 || !!err) {
-      throw new Error('UnexpectedCallbackCall');
-    }
-
-    throw new Error('CallbackError');
-  };
-};
+    // Wait a moment to see if the callback is called again
+    return setTimeout(() => resolve(calls), 10);
+  });
+});
 
 // Create a swap in, then see which swaps the service is asked to cancel
 const swapOf = async ({args, cbk}) => {
+  // Exit early when the swap in uses a callback
+  if (!!cbk) {
+    const calls = await swapWithCallback(args);
+
+    return {calls, cancels: args.service.cancels};
+  }
+
   try {
-    const res = await createSwapIn(args, cbk);
+    const res = await createSwapIn(args);
 
     return {cancels: args.service.cancels, swap: res};
   } catch (err) {
@@ -253,6 +355,26 @@ const tests = [
     error: [400, 'ExpectedUniqueUtxosToCreateSwapIn'],
   },
   {
+    args: makeArgs({utxos: [{...utxo, key_family: '1'}]}),
+    description: 'Utxo key families are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxo, key_index: '1'}]}),
+    description: 'Utxo key indexes are expected to be numbers',
+    error: [400, 'ExpectedValidUtxoKeysToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxo, key_index: -1}]}),
+    description: 'Utxo key indexes are expected to not be negative',
+    error: [400, 'ExpectedValidUtxoKeysToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({utxos: [{...utxo, key_family: 2 ** 31}]}),
+    description: 'Utxo key families are expected to fit a key locator',
+    error: [400, 'ExpectedValidUtxoKeysToCreateSwapIn'],
+  },
+  {
     args: makeArgs({fee: undefined}),
     description: 'A fee is expected',
     error: [400, 'ExpectedFeeToCreateSwapIn'],
@@ -261,6 +383,16 @@ const tests = [
     args: makeArgs({in_through: 'in_through'}),
     description: 'An in through public key is expected',
     error: [400, 'ExpectedInThroughPublicKeyForSwapIn'],
+  },
+  {
+    args: makeArgs({in_through: `04${serverKey.slice(2)}`}),
+    description: 'An in through public key is expected to be a valid key',
+    error: [400, 'ExpectedInThroughPublicKeyForSwapIn'],
+  },
+  {
+    args: makeArgs({in_through: invoiceDestination}),
+    description: 'An in through peer is expected apart from the destination',
+    error: [400, 'ExpectedInThroughPeerApartFromDestination'],
   },
   {
     args: makeArgs({max_timeout_height: undefined}),
@@ -347,6 +479,55 @@ const tests = [
     error: [400, 'ExpectedNonDustChangeForSwapIn', {change: 100}],
   },
   {
+    args: makeArgs({expiry: undefined}),
+    description: 'A shared address expiry is expected',
+    error: [400, 'ExpectedSharedAddressExpiryToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({key_family: undefined}),
+    description: 'A registered key family is expected',
+    error: [400, 'ExpectedKeyFamilyToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({key_index: undefined}),
+    description: 'A registered key index is expected',
+    error: [400, 'ExpectedKeyIndexToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A registered key index is expected to fit a key locator',
+    error: [400, 'ExpectedKeyIndexToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({new_key_family: undefined}),
+    description: 'A key family for new keys is expected',
+    error: [400, 'ExpectedNewKeyFamilyToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({new_key_family: 42060}),
+    description: 'New keys are expected to be apart from the registered key',
+    error: [400, 'ExpectedNewKeyFamilyApartFromRegisteredKey'],
+  },
+  {
+    args: makeArgs({lnd: undefined}),
+    description: 'An LND object is expected',
+    error: [400, 'ExpectedAuthenticatedLndToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({service_public_key: undefined}),
+    description: 'A shared address service key is expected',
+    error: [400, 'ExpectedSharedAddressServiceKeyToCreateSwapIn'],
+  },
+  {
+    args: makeArgs({expiry: 0}),
+    description: 'Valid shared addresses are expected',
+    error: [
+      400,
+      'FailedToDeriveSharedAddressToCreateSwapIn',
+      {err: new Error('ExpectedExpiryBlocksCountForSharedAddressScript')},
+    ],
+  },
+  {
     args: makeArgs({
       service: {
         pushStaticAddressHtlcSigs: () => {},
@@ -406,14 +587,20 @@ const tests = [
   },
   {
     args: makeArgs({
-      service: makeService({expected: {amount: '251000'}}),
+      service: makeService({
+        expected: {amount: '251000', change_output: changeOutput},
+      }),
       utxos: [{...utxo, tokens: 300000}],
     }),
-    description: 'Create a swap in with change',
+    description: 'Create a swap in with change to a new shared address',
     expected: {
       cancels: [],
       swap: {
         ...swap,
+        change_address: changeAddress.address,
+        change_key_family: 42061,
+        change_key_index: 0,
+        change_output_script: changeAddress.output_script,
         fallbacks: [
           {...swap.fallbacks[0], fee: 1540},
           {...swap.fallbacks[1], fee: 3080},
@@ -421,6 +608,25 @@ const tests = [
         ],
       },
     },
+  },
+  {
+    args: makeArgs({
+      utxos: [{...utxo, key_family: 42061, key_index: 0, tokens: 300000}],
+    }),
+    description: 'Change is not sent to a key that is already in use',
+    error: [400, 'UnexpectedReusedKeyForSwapInChange'],
+  },
+  {
+    args: makeArgs({
+      service: makeService({
+        expected: {
+          deposit_to_client_pubkeys: {[utxoOutpoint]: descriptorOf(otherKey)},
+        },
+      }),
+      utxos: [otherUtxo],
+    }),
+    description: 'Create a swap in from another shared address',
+    expected: {swap, cancels: []},
   },
   {
     args: makeArgs({
@@ -601,9 +807,18 @@ const tests = [
   },
   {
     args: makeArgs({}),
-    cbk: throwingCallback(),
-    description: 'A callback that throws does not cancel the swap',
-    expected: {cancels: [], err: new Error('CallbackError')},
+    cbk: true,
+    description: 'A swap in made with a callback calls back once',
+    expected: {calls: [{err: null, res: swap}], cancels: []},
+  },
+  {
+    args: withResponse({htlc_expiry: 0}),
+    cbk: true,
+    description: 'A canceled swap in made with a callback calls back once',
+    expected: {
+      calls: [{err: [503, 'ExpectedHtlcTimeoutForSwapIn'], res: undefined}],
+      cancels: [id],
+    },
   },
 ];
 

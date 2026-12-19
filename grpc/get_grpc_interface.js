@@ -10,7 +10,7 @@ const {protoFiles} = require('./conf/grpc_config');
 const {serviceName} = require('./conf/grpc_config');
 const {serviceTypes} = require('./conf/grpc_config');
 
-const isHex = n => !(n.length % 2) && /^[0-9A-F]*$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]*$/i.test(n);
 const {keys} = Object;
 
 /** GRPC interface to remote swap server
@@ -50,7 +50,9 @@ module.exports = ({cert, socket}) => {
 
   const rpc = grpc.loadPackageDefinition(packageDefinition);
 
-  const encoding = !!cert && isHex(cert) ? 'hex' : 'base64';
+  const isHexCert = !!cert && isHex(cert) && !(cert.length % 2);
+
+  const encoding = isHexCert ? 'hex' : 'base64';
 
   const certificate = !cert ? undefined : Buffer.from(cert, encoding);
 

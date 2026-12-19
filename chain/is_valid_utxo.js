@@ -1,4 +1,4 @@
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const isHeight = n => Number.isInteger(n) && n >= 0;
 const isTokens = n => Number.isSafeInteger(n) && n > 0;
 const isVout = n => Number.isInteger(n) && n >= 0 && n <= 4294967295;

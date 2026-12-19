@@ -5,7 +5,7 @@ const {idForTransaction} = require('@alexbosworth/blockchain');
 const {returnResult} = require('asyncjs-util');
 
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const notFinishedMessage = 'swap not finished yet';
 const reversed = buffer => Buffer.from(buffer).reverse();
 

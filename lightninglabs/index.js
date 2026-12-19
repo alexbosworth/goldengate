@@ -4,6 +4,7 @@ const createSharedAddress = require('./create_shared_address');
 const createSwapIn = require('./create_swap_in');
 const createSwapOut = require('./create_swap_out');
 const deferSwapInCoopSettlement = require('./defer_swap_in_coop_settlement');
+const deriveNewSharedAddress = require('./derive_new_shared_address');
 const getCoopSignedTx = require('./get_coop_signed_tx');
 const getSwapInQuote = require('./get_swap_in_quote');
 const getSwapInTerms = require('./get_swap_in_terms');
@@ -30,6 +31,7 @@ module.exports = {
   createSwapIn,
   createSwapOut,
   deferSwapInCoopSettlement,
+  deriveNewSharedAddress,
   getCoopSignedTx,
   getSwapInQuote,
   getSwapInTerms,

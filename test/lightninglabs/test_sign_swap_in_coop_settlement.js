@@ -11,6 +11,7 @@ const {makeLnd} = require('mock-lnd');
 const {makeRpcError} = require('mock-lnd');
 const {numberAsCompactInt} = require('@alexbosworth/blockchain');
 const {payInvoice} = require('mock-lnd');
+const {pointFromScalar} = require('tiny-secp256k1');
 const {v1HashToSign} = require('p2tr');
 
 const {encodeTransaction} = require('./../../transactions');
@@ -25,6 +26,7 @@ const expiry = 14400;
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const metadata = {get: () => []};
 const otherId = Buffer.alloc(32, 8).toString('hex');
+const otherSecret = Buffer.alloc(32, 3).toString('hex');
 const outpoint = n => `${n.transaction_id}:${n.transaction_vout}`;
 const psbtError = 'ExpectedHexSerializedPartiallySignedBitcoinTransaction';
 const serverScript = `0014${Buffer.alloc(20, 4).toString('hex')}`;
@@ -32,6 +34,8 @@ const serviceKey = '024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a725
 const sha256 = hex => createHash('sha256').update(Buffer.from(hex, 'hex'));
 const swapSecret = Buffer.alloc(32, 9).toString('hex');
 const upper = n => ({...n, transaction_id: n.transaction_id.toUpperCase()});
+const upperAt = (n, s) => n.script !== s ? n : {...n, script: s.toUpperCase()};
+const upperPrevout = n => ({...n, script: n.script.toUpperCase()});
 
 const id = sha256(swapSecret).digest('hex');
 
@@ -41,6 +45,27 @@ const address = sharedAddressScript({
   network: 'btc',
   server_public_key: serviceKey,
 });
+
+// The client key of another shared address
+const otherKey = bufferAsHex(pointFromScalar(hexAsBuffer(otherSecret)));
+
+// Another shared address of the client
+const otherAddress = sharedAddressScript({
+  expiry,
+  client_public_key: otherKey,
+  network: 'btc',
+  server_public_key: serviceKey,
+});
+
+// The shared address that the service cosigns a utxo with
+const cosignedAddress = utxo => {
+  // Exit early when the utxo is at the default shared address
+  if (utxo.key_family === undefined) {
+    return undefined;
+  }
+
+  return {client_public_key: otherKey, root_hash: otherAddress.root_hash};
+};
 
 const utxos = [
   {tokens: 200000, transaction_id: sha256('01').digest('hex'), vout: 1},
@@ -58,11 +83,25 @@ const foreign = {
   transaction_vout: 0,
 };
 
+// Utxos where the second utxo is at the other shared address
+const mixed = [utxos[0], {...utxos[1], key_family: 42061, key_index: 2}];
+
+// The output script of the shared address that a utxo is at
+const scriptOf = utxo => {
+  return (!cosignedAddress(utxo) ? address : otherAddress).output_script;
+};
+
 // Make a sweep PSBT that spends the utxos along with a foreign input
-const makeSweep = ({change, changeScript, extra}) => {
+const makeSweep = ({change, changeScript, extra, otherChange, spent}) => {
   const asUtxo = n => ({id: n.transaction_id, vout: n.transaction_vout});
 
-  const spends = utxos.map(n => ({...n, script: address.output_script}))
+  const spends = (spent || utxos)
+    .map(utxo => ({
+      script: scriptOf(utxo),
+      tokens: utxo.tokens,
+      transaction_id: utxo.transaction_id,
+      transaction_vout: utxo.transaction_vout,
+    }))
     .concat(foreign)
     .concat(extra || []);
 
@@ -72,6 +111,11 @@ const makeSweep = ({change, changeScript, extra}) => {
     const script = changeScript || address.output_script;
 
     outputs.push({script, tokens: change});
+  }
+
+  // Change of another swap can go to another shared address
+  if (!!otherChange) {
+    outputs.push({script: otherAddress.output_script, tokens: otherChange});
   }
 
   const {psbt} = createPsbt({
@@ -115,7 +159,10 @@ const makeDoubleSpendPsbt = () => {
 const swapLnd = ({failures, is_unpaid}) => {
   const lnd = makeLnd({
     failures,
-    keys: [{family: 42060, index: 7, secret: clientSecret}],
+    keys: [
+      {family: 42060, index: 7, secret: clientSecret},
+      {family: 42061, index: 2, secret: otherSecret},
+    ],
   });
 
   // A fake LND adds the invoice right away
@@ -156,8 +203,14 @@ const sweep = makeSweep({change: 49000});
 
 const swap = {utxos, id, tokens: 251000};
 
+// A prevout script given as a buffer of its hex text
+// A change script given as a buffer of its hex text
+const bufferChange = Buffer.from(otherAddress.output_script);
+
+const bufferScript = Buffer.from(sweep.spends[0].script);
+
 // A fake swap service that keeps the pushes of sweep signatures
-const makeService = () => {
+const makeService = swapUtxos => {
   const cosigner = sharedAddressCosigner({
     client_public_key: clientKey,
     root_hash: address.root_hash,
@@ -166,8 +219,8 @@ const makeService = () => {
   const pushes = [];
 
   // Every service starts the same sessions in order, so the nonces match
-  const nonces = utxos.map(utxo => ({
-    nonce: cosigner.nonceFor(outpoint(utxo)),
+  const nonces = (swapUtxos || utxos).map(utxo => ({
+    nonce: cosigner.nonceFor(outpoint(utxo), cosignedAddress(utxo)),
     transaction_id: utxo.transaction_id,
     transaction_vout: utxo.transaction_vout,
   }));
@@ -211,6 +264,45 @@ const short = makeSweep({extra, change: 49000});
 // A sweep of all of the swap utxos
 const noChange = makeSweep({});
 
+// A batched sweep with the change of the other swap to another address
+const split = makeSweep({extra, change: 49000, otherChange: 30000});
+
+// A sweep of utxos at different shared addresses with a change address
+const mixedSweep = makeSweep({
+  change: 49000,
+  changeScript: otherAddress.output_script,
+  spent: mixed,
+});
+
+// A sweep of utxos at different shared addresses with change back
+const mixedBack = makeSweep({change: 49000, spent: mixed});
+
+// The service nonces for the utxos at different shared addresses
+const mixedNonces = makeService(mixed).nonces;
+
+// A sweep that also spends an unknown utxo at a swap change address
+const changeSweep = makeSweep({
+  change: 49000,
+  changeScript: otherAddress.output_script,
+  extra: {...other, script: otherAddress.output_script},
+});
+
+// The change address script with its hex in upper case
+const upperScript = otherAddress.output_script.toUpperCase();
+
+// The unknown utxo at the change address with its script hex in upper case
+const upperSpends = changeSweep.spends.map(spend => {
+  return upperAt(spend, otherAddress.output_script);
+});
+
+// A swap with utxos at different shared addresses and a change address
+const mixedSwap = {
+  id,
+  change_output_script: otherAddress.output_script,
+  tokens: 251000,
+  utxos: mixed,
+};
+
 // A fake LND where the payment lookup is slow and signing is not expected
 const makeUnpaidLnd = () => {
   const lnd = swapLnd({
@@ -231,6 +323,32 @@ const makeUnpaidLnd = () => {
 
   return lnd;
 };
+
+// A fake LND where the swap invoice lookup is changed after it is paid
+const changedInvoiceLnd = change => {
+  const lnd = swapLnd({});
+
+  const {lookupInvoice} = lnd.default;
+
+  lnd.default.lookupInvoice = (args, cbk) => {
+    return lookupInvoice(args, (err, res) => cbk(err, change(res)));
+  };
+
+  return lnd;
+};
+
+// The payment HTLC is paid, but is still pending its final settlement
+const pendingSettle = res => ({
+  ...res,
+  htlcs: res.htlcs.map(htlc => ({...htlc, state: 'PENDING_SETTLE'})),
+  state: 'PENDING_SETTLE',
+});
+
+// The invoice is settled with less than its amount
+const underpaid = res => ({
+  ...res,
+  htlcs: res.htlcs.map(htlc => ({...htlc, amt_msat: '250999999'})),
+});
 
 const makeArgs = overrides => {
   const args = {
@@ -339,6 +457,11 @@ const tests = [
     error: [400, 'ExpectedSwapHashToSignSettlement'],
   },
   {
+    args: makeArgs({id: Buffer.from(id)}),
+    description: 'A swap hash is expected to be a hex string',
+    error: [400, 'ExpectedSwapHashToSignSettlement'],
+  },
+  {
     args: makeArgs({key_family: undefined}),
     description: 'A key family is expected',
     error: [400, 'ExpectedKeyFamilyToSignSettlement'],
@@ -346,6 +469,16 @@ const tests = [
   {
     args: makeArgs({key_index: undefined}),
     description: 'A key index is expected',
+    error: [400, 'ExpectedKeyIndexToSignSettlement'],
+  },
+  {
+    args: makeArgs({key_family: -1}),
+    description: 'A key family is expected to not be negative',
+    error: [400, 'ExpectedKeyFamilyToSignSettlement'],
+  },
+  {
+    args: makeArgs({key_index: 2 ** 32 + 7}),
+    description: 'A key index is expected to fit a key locator',
     error: [400, 'ExpectedKeyIndexToSignSettlement'],
   },
   {
@@ -394,6 +527,16 @@ const tests = [
     error: [400, 'ExpectedPrevoutsToSignSettlement'],
   },
   {
+    args: makeArgs({prevouts: [{...sweep.spends[0], script: bufferScript}]}),
+    description: 'Prevout scripts are expected to be hex strings',
+    error: [400, 'ExpectedPrevoutsToSignSettlement'],
+  },
+  {
+    args: makeArgs({prevouts: [{...sweep.spends[0], script: '0'}]}),
+    description: 'Prevout scripts are expected to be whole bytes of hex',
+    error: [400, 'ExpectedPrevoutsToSignSettlement'],
+  },
+  {
     args: makeArgs({psbt: undefined}),
     description: 'A sweep PSBT is expected',
     error: [400, 'ExpectedPsbtToSignSettlement'],
@@ -430,6 +573,32 @@ const tests = [
   {
     args: makeArgs({swaps: [{id, tokens: 1, utxos: [{tokens: 1}]}]}),
     description: 'Swap utxos are expected to have outpoints',
+    error: [400, 'ExpectedValidSwapsToSignSettlement'],
+  },
+  {
+    args: makeArgs({
+      swaps: [{...swap, change_output_script: bufferChange}],
+    }),
+    description: 'Swap change scripts are expected to be hex strings',
+    error: [400, 'ExpectedValidSwapsToSignSettlement'],
+  },
+  {
+    args: makeArgs({
+      swaps: [{id, tokens: 1, utxos: [{...utxos[0], key_family: '1'}]}],
+    }),
+    description: 'Swap utxo key families are expected to be numbers',
+    error: [400, 'ExpectedValidSwapsToSignSettlement'],
+  },
+  {
+    args: makeArgs({
+      swaps: [{id, tokens: 1, utxos: [{...utxos[0], key_index: '1'}]}],
+    }),
+    description: 'Swap utxo key indexes are expected to be numbers',
+    error: [400, 'ExpectedValidSwapsToSignSettlement'],
+  },
+  {
+    args: makeArgs({swaps: [{...swap, change_output_script: serverScript}]}),
+    description: 'Swap change output scripts are expected to be taproot',
     error: [400, 'ExpectedValidSwapsToSignSettlement'],
   },
   {
@@ -642,6 +811,16 @@ const tests = [
     expected: settlementFor({...sweep, signing: nonces}),
   },
   {
+    args: makeArgs({lnd: changedInvoiceLnd(pendingSettle)}),
+    description: 'A swap payment pending final settlement is not paid yet',
+    error: [425, 'ExpectedPaidSwapToSignSettlement'],
+  },
+  {
+    args: makeArgs({lnd: changedInvoiceLnd(underpaid)}),
+    description: 'A swap settled with less than its amount is not cosigned',
+    error: [400, 'ExpectedFullSwapPaymentToSignSettlement'],
+  },
+  {
     args: makeArgs({id: id.toUpperCase()}),
     description: 'Sign a sweep of a swap with an uppercase swap hash',
     expected: settlementFor({...sweep, signing: nonces}),
@@ -663,6 +842,99 @@ const tests = [
     }),
     description: 'A batch of swaps is signed with the change of every swap',
     expected: settlementFor({...full, signing: nonces}),
+  },
+  {
+    args: makeArgs({
+      prevouts: split.spends,
+      psbt: split.psbt,
+      swaps: [
+        swap,
+        {...otherSwap, change_output_script: otherAddress.output_script},
+      ],
+    }),
+    description: 'Change of swaps in a batch can go to different addresses',
+    expected: settlementFor({...split, signing: nonces}),
+  },
+  {
+    args: makeArgs({
+      prevouts: full.spends,
+      psbt: full.psbt,
+      swaps: [
+        swap,
+        {...otherSwap, change_output_script: otherAddress.output_script},
+      ],
+    }),
+    description: 'Change to a change address is not paid to another address',
+    error: [400, 'ExpectedChangeToSharedAddress', {change: 49000}],
+  },
+  {
+    args: makeArgs({
+      nonces: mixedNonces,
+      prevouts: mixedSweep.spends,
+      psbt: mixedSweep.psbt,
+      service: makeService(mixed),
+      swaps: [mixedSwap],
+    }),
+    description: 'Sign a sweep of utxos at different shared addresses',
+    expected: settlementFor({...mixedSweep, signing: mixedNonces}),
+  },
+  {
+    args: makeArgs({
+      nonces: mixedNonces,
+      prevouts: mixedBack.spends,
+      psbt: mixedBack.psbt,
+      service: makeService(mixed),
+      swaps: [mixedSwap],
+    }),
+    description: 'Change is expected to go to the change address of a swap',
+    error: [400, 'ExpectedChangeToSharedAddress', {change: 49000}],
+  },
+  {
+    args: makeArgs({
+      prevouts: changeSweep.spends,
+      psbt: changeSweep.psbt,
+      swaps: [{...swap, change_output_script: otherAddress.output_script}],
+    }),
+    description: 'Utxos at a swap change address are expected to be known',
+    error: [400, 'UnexpectedUnknownUtxoInCoopSettlement'],
+  },
+  {
+    args: makeArgs({
+      prevouts: upperSpends,
+      psbt: changeSweep.psbt,
+      swaps: [{...swap, change_output_script: otherAddress.output_script}],
+    }),
+    description: 'Unknown utxos are known by script regardless of hex case',
+    error: [400, 'UnexpectedUnknownUtxoInCoopSettlement'],
+  },
+  {
+    args: makeArgs({
+      prevouts: changeSweep.spends,
+      psbt: changeSweep.psbt,
+      swaps: [{...swap, change_output_script: upperScript}],
+    }),
+    description: 'Change addresses are known regardless of hex case',
+    error: [400, 'UnexpectedUnknownUtxoInCoopSettlement'],
+  },
+  {
+    args: makeArgs({
+      nonces: mixedNonces,
+      prevouts: mixedSweep.spends.map(upperPrevout),
+      psbt: mixedSweep.psbt,
+      service: makeService(mixed),
+      swaps: [mixedSwap],
+    }),
+    description: 'Prevout scripts are matched regardless of hex case',
+    expected: settlementFor({...mixedSweep, signing: mixedNonces}),
+  },
+  {
+    args: makeArgs({
+      nonces: mixedNonces,
+      service: makeService(mixed),
+      swaps: [mixedSwap],
+    }),
+    description: 'Utxos to sign are expected to spend their own address',
+    error: [400, 'ExpectedSharedAddressSpendsInCoopSettlement'],
   },
   {
     args: makeArgs({

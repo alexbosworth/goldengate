@@ -34,6 +34,7 @@ const {getSharedUtxos} = require('./../../');
 const {sharedAddressScript} = require('./../../');
 const {signSwapInCoopSettlement} = require('./../../');
 const {waitForSameChainTip} = require('./../macros');
+const {waitForSettledInvoice} = require('./../macros');
 
 const bufferAsHex = buffer => buffer.toString('hex');
 const expiry = 14400;
@@ -161,10 +162,13 @@ test(`Sign batched swap in sweep`, async () => {
     const second = await makeSwap('second');
 
     // The server pays every swap once the channel is ready to use
-    await asyncEachSeries([first, second, other], async ({request}) => {
-      return await asyncRetry({interval, times}, async () => {
+    await asyncEachSeries([first, second, other], async ({id, request}) => {
+      await asyncRetry({interval, times}, async () => {
         return await pay({request, lnd: server.lnd});
       });
+
+      // The payment can be reclaimed until it is settled
+      return await waitForSettledInvoice({id, lnd: client.lnd});
     });
 
     // The server sweeps the utxos of every swap in one transaction

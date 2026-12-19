@@ -27,6 +27,11 @@ const controlKey = transaction => {
   return control.slice(2, 66);
 };
 
+const defaultOutput = v1OutputScript({
+  hash: hashForTree({branches: fixtures.script_branches}).hash,
+  internal_key: fixtures.internal_key,
+});
+
 const output = v1OutputScript({
   hash: hashForTree({branches: fixtures.script_branches}).hash,
   internal_key: internalKey,
@@ -204,7 +209,11 @@ const tests = [
     expected: {fee_rate: 2, internal_key: internalKey},
   },
   {
-    args: makeArgs({internal_key: undefined}),
+    args: makeArgs({
+      external_key: defaultOutput.external_key,
+      internal_key: undefined,
+      output_script: defaultOutput.script,
+    }),
     description: 'A claim without an internal key uses the default key',
     expected: {fee_rate: 2, internal_key: defaultInternalKey},
   },

@@ -1,7 +1,6 @@
 const asyncAuto = require('async/auto');
 const asyncify = require('async/asyncify');
 const {controlBlock} = require('p2tr');
-const {getPublicKey} = require('ln-service');
 const {idForTransaction} = require('@alexbosworth/blockchain');
 const {outputScriptForAddress} = require('@alexbosworth/blockchain');
 const {returnResult} = require('asyncjs-util');
@@ -9,19 +8,21 @@ const {signTransaction} = require('ln-service');
 const {sizeOfTransaction} = require('@alexbosworth/blockchain');
 const {v1HashToSign} = require('p2tr');
 
+const {dustLimitForScript} = require('./../transactions');
 const {encodeTransaction} = require('./../transactions');
+const getSharedAddressKeys = require('./get_shared_address_keys');
 const isValidRefundSignature = require('./is_valid_refund_signature');
 const {names} = require('./../conf/networks');
 const {sharedAddressScript} = require('./../script');
 
 const asTx = components => encodeTransaction(components).transaction;
 const {ceil} = Math;
-const dustTokens = 546;
 const emptyScript = '';
 const {isArray} = Array;
 const isFeeRate = n => Number.isFinite(n) && n > 0;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const {isInteger} = Number;
+const isLocator = n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
 const {isSafeInteger} = Number;
 const lockTime = 0;
 const maxLocktimeHeight = 499999999;
@@ -36,8 +37,12 @@ const xOnlyKey = key => key.slice(2);
 
 /** Sign a refund of expired shared address utxos
 
+  A utxo without a key family or key index is at the default shared address
+
   {
     utxos: [{
+      [key_family]: <Utxo Shared Address Client Key Family Number>
+      [key_index]: <Utxo Shared Address Client Key Index Number>
       tokens: <Utxo Tokens Number>
       transaction_id: <Utxo Transaction Id Hex String>
       transaction_vout: <Utxo Transaction Output Index Number>
@@ -87,6 +92,19 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedValidUtxosForSharedUtxosRefund']);
         }
 
+        // A utxo can have its own shared address key
+        const isKeyLocator = utxo => {
+          if (utxo.key_family !== undefined && !isLocator(utxo.key_family)) {
+            return false;
+          }
+
+          return utxo.key_index === undefined || isLocator(utxo.key_index);
+        };
+
+        if (!args.utxos.every(isKeyLocator)) {
+          return cbk([400, 'ExpectedValidUtxoKeysForSharedUtxosRefund']);
+        }
+
         if (sumOf(args.utxos) > maxTokens) {
           return cbk([400, 'ExpectedValidUtxosForSharedUtxosRefund']);
         }
@@ -117,11 +135,11 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedFeeRateForSharedUtxosRefund']);
         }
 
-        if (!isInteger(args.key_family)) {
+        if (!isLocator(args.key_family)) {
           return cbk([400, 'ExpectedKeyFamilyForSharedUtxosRefund']);
         }
 
-        if (!isInteger(args.key_index)) {
+        if (!isLocator(args.key_index)) {
           return cbk([400, 'ExpectedKeyIndexForSharedUtxosRefund']);
         }
 
@@ -144,12 +162,13 @@ module.exports = (args, cbk) => {
         return cbk();
       },
 
-      // Get the shared address client public key
-      getKey: ['validate', ({}, cbk) => {
-        return getPublicKey({
-          family: args.key_family,
-          index: args.key_index,
+      // Get the shared address client public keys of the utxos
+      getKeys: ['validate', ({}, cbk) => {
+        return getSharedAddressKeys({
+          key_family: args.key_family,
+          key_index: args.key_index,
           lnd: args.lnd,
+          utxos: args.utxos,
         },
         cbk);
       }],
@@ -168,34 +187,46 @@ module.exports = (args, cbk) => {
         }
       })],
 
-      // Derive the shared address that the utxos were sent to
-      address: ['getKey', asyncify(({getKey}) => {
+      // Derive the shared addresses that the utxos were sent to
+      derived: ['getKeys', asyncify(({getKeys}) => {
+        // Derive the shared address of a client key
+        const derive = key => sharedAddressScript({
+          client_public_key: key,
+          expiry: args.expiry,
+          network: args.network,
+          server_public_key: args.service_public_key,
+        });
+
+        // The control block proves the timeout path is in the address
+        const blockFor = address => controlBlock({
+          external_key: address.external_key,
+          internal_key: address.internal_key,
+          leaf_script: address.timeout_script,
+          script_branches: address.script_branches,
+        });
+
         try {
-          const address = sharedAddressScript({
-            client_public_key: getKey.public_key,
-            expiry: args.expiry,
-            network: args.network,
-            server_public_key: args.service_public_key,
-          });
+          const addresses = getKeys.utxos.map(n => derive(n.public_key));
 
-          // The control block proves the timeout path is in the address
-          const {block} = controlBlock({
-            external_key: address.external_key,
-            internal_key: address.internal_key,
-            leaf_script: address.timeout_script,
-            script_branches: address.script_branches,
-          });
+          const blocks = addresses.map(n => blockFor(n));
 
-          return {
-            block,
-            output_script: address.output_script,
-            signing_key: xOnlyKey(getKey.public_key),
-            timeout_script: address.timeout_script,
-          };
+          return {addresses, blocks};
         } catch (err) {
           throw [400, 'FailedToDeriveSharedAddressToRefund', {err}];
         }
       })],
+
+      // The timeout path of the shared address of every utxo
+      address: ['derived', 'getKeys', ({derived, getKeys}, cbk) => {
+        return cbk(null, derived.addresses.map((address, i) => ({
+          block: derived.blocks[i].block,
+          key_family: getKeys.utxos[i].key_family,
+          key_index: getKeys.utxos[i].key_index,
+          output_script: address.output_script,
+          signing_key: xOnlyKey(getKeys.utxos[i].public_key),
+          timeout_script: address.timeout_script,
+        })));
+      }],
 
       // Make the unsigned refund transaction
       unsigned: ['address', 'sweepScript', ({address, sweepScript}, cbk) => {
@@ -211,15 +242,19 @@ module.exports = (args, cbk) => {
           vout: utxo.transaction_vout,
         }));
 
-        // Every timeout path witness has the same size so the fee is exact
-        const witness = [address.timeout_script, address.block];
+        // Every utxo is spent through the timeout path of its own address
+        const witnesses = address.map(n => [n.timeout_script, n.block]);
 
-        const dummyWitness = [placeholderSignature].concat(witness);
+        // Timeout path witnesses have a fixed size so the fee is exact
+        const dummyInputs = inputs.map((input, vin) => ({
+          ...input,
+          witness: [placeholderSignature].concat(witnesses[vin]),
+        }));
 
         const {vsize} = sizeOfTransaction({
           transaction: asTx({
             locktime,
-            inputs: inputs.map(input => ({...input, witness: dummyWitness})),
+            inputs: dummyInputs,
             outputs: [{script: sweepScript, tokens: total}],
             version: txVersion,
           }),
@@ -227,7 +262,10 @@ module.exports = (args, cbk) => {
 
         const fee = ceil(args.fee_tokens_per_vbyte * vsize);
 
-        if (total - fee <= dustTokens) {
+        const dust = dustLimitForScript({script: sweepScript}).tokens;
+
+        // The refund output has to be relayed, so it cannot be dust
+        if (total - fee < dust) {
           return cbk([400, 'ExpectedMoreTokensForSharedUtxosRefund', {fee}]);
         }
 
@@ -237,9 +275,9 @@ module.exports = (args, cbk) => {
           inputs,
           locktime,
           outputs,
-          witness,
-          spends: args.utxos.map(utxo => ({
-            script: address.output_script,
+          witnesses,
+          spends: args.utxos.map((utxo, vin) => ({
+            script: address[vin].output_script,
             tokens: utxo.tokens,
           })),
           transaction: asTx({
@@ -251,17 +289,17 @@ module.exports = (args, cbk) => {
         });
       }],
 
-      // Sign the utxo spends with the shared address client key
+      // Sign the utxo spends with the shared address client keys
       sign: ['address', 'unsigned', ({address, unsigned}, cbk) => {
         return signTransaction({
           inputs: args.utxos.map((utxo, vin) => ({
             vin,
-            key_family: args.key_family,
-            key_index: args.key_index,
-            output_script: address.output_script,
+            key_family: address[vin].key_family,
+            key_index: address[vin].key_index,
+            output_script: address[vin].output_script,
             output_tokens: utxo.tokens,
             sighash: sighashDefault,
-            witness_script: address.timeout_script,
+            witness_script: address[vin].timeout_script,
           })),
           lnd: args.lnd,
           transaction: unsigned.transaction,
@@ -274,7 +312,7 @@ module.exports = (args, cbk) => {
         const hashes = unsigned.inputs.map((input, vin) => {
           const {hash} = v1HashToSign({
             vin,
-            leaf: {script: address.timeout_script},
+            leaf: {script: address[vin].timeout_script},
             sighash: sighashDefault,
             spends: unsigned.spends,
             transaction: unsigned.transaction,
@@ -302,7 +340,7 @@ module.exports = (args, cbk) => {
         const isValid = (signature, vin) => isValidRefundSignature({
           signature,
           hash: hashes[vin],
-          key: address.signing_key,
+          key: address[vin].signing_key,
         });
 
         if (!signatures.every(isValid)) {
@@ -317,7 +355,7 @@ module.exports = (args, cbk) => {
         const {transaction} = encodeTransaction({
           inputs: unsigned.inputs.map((input, vin) => ({
             ...input,
-            witness: [signatures[vin]].concat(unsigned.witness),
+            witness: [signatures[vin]].concat(unsigned.witnesses[vin]),
           })),
           locktime: unsigned.locktime,
           outputs: unsigned.outputs,

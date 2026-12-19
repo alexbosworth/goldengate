@@ -4,11 +4,11 @@ const asyncMapSeries = require('async/mapSeries');
 const {componentsOfTransaction} = require('@alexbosworth/blockchain');
 const {decodePsbt} = require('psbt');
 const {getInvoice} = require('ln-service');
-const {getPublicKey} = require('ln-service');
 const {idForTransaction} = require('@alexbosworth/blockchain');
 const {returnResult} = require('asyncjs-util');
 const {v1HashToSign} = require('p2tr');
 
+const getSharedAddressKeys = require('./get_shared_address_keys');
 const partialSignSharedAddress = require('./partial_sign_shared_address');
 const {sharedAddressScript} = require('./../script');
 
@@ -16,12 +16,18 @@ const asOutpoint = n => ({transaction_id: n.id, transaction_vout: n.vout});
 const flatten = arr => [].concat(...arr);
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const {isArray} = Array;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
-const isHex = n => !!n && !(n.length % 2) && /^[0-9A-F]*$/i.test(n);
+const isBelow = (a, b) => BigInt(a) < BigInt(b);
+const isChange = (n, m) => n.script === m.script && n.tokens === m.tokens;
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]+$/i.test(n);
 const {isInteger} = Number;
-const isNonce = n => !!n && /^[0-9A-F]{132}$/i.test(n);
+const isLocator = n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
+const isNonce = n => typeof n === 'string' && /^[0-9A-F]{132}$/i.test(n);
+const isP2tr = n => typeof n === 'string' && /^5120[0-9A-F]{64}$/i.test(n);
 const {isSafeInteger} = Number;
 const isSameHash = (a, b) => a.toLowerCase() === b.toLowerCase();
+const isSameScript = (a, b) => a.toLowerCase() === b.toLowerCase();
+const {keys} = Object;
 const outpoint = n => `${n.transaction_id}:${n.transaction_vout}`;
 const reversed = buffer => Buffer.from(buffer).reverse();
 const sighashDefault = 0;
@@ -33,6 +39,9 @@ const sumOf = utxos => utxos.reduce((sum, n) => sum + n.tokens, 0);
 
   The swap payment request has to be paid to `lnd` before it can be cosigned,
   defer cosigning an unpaid swap with `deferSwapInCoopSettlement`
+
+  A swap utxo without a key family or key index is at the default shared
+  address, and swap change without a change output script goes back to it
 
   {
     expiry: <Shared Address Expiry Blocks Count Number>
@@ -57,7 +66,10 @@ const sumOf = utxos => utxos.reduce((sum, n) => sum + n.tokens, 0);
     service: <Swap Service Object>
     service_public_key: <Shared Address Service Public Key Hex String>
     swaps: [{
+      [change_output_script]: <Change Shared Address Output Script Hex String>
       utxos: [{
+        [key_family]: <Utxo Shared Address Client Key Family Number>
+        [key_index]: <Utxo Shared Address Client Key Index Number>
         tokens: <Utxo Tokens Number>
         transaction_id: <Utxo Transaction Id Hex String>
         transaction_vout: <Utxo Transaction Output Index Number>
@@ -85,11 +97,11 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedSwapHashToSignSettlement']);
         }
 
-        if (!isInteger(args.key_family)) {
+        if (!isLocator(args.key_family)) {
           return cbk([400, 'ExpectedKeyFamilyToSignSettlement']);
         }
 
-        if (!isInteger(args.key_index)) {
+        if (!isLocator(args.key_index)) {
           return cbk([400, 'ExpectedKeyIndexToSignSettlement']);
         }
 
@@ -132,6 +144,11 @@ module.exports = (args, cbk) => {
             return false;
           }
 
+          // Hex is two characters per byte
+          if (!!(prevout.script.length % 2)) {
+            return false;
+          }
+
           return isSafeInteger(prevout.tokens) && prevout.tokens >= 0;
         };
 
@@ -155,9 +172,17 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedSwapsToSignSettlement']);
         }
 
-        // A utxo is an outpoint with a value
+        // A utxo is an outpoint with a value and maybe its own address key
         const isUtxo = utxo => {
           if (!isOutpoint(utxo)) {
+            return false;
+          }
+
+          if (utxo.key_family !== undefined && !isLocator(utxo.key_family)) {
+            return false;
+          }
+
+          if (utxo.key_index !== undefined && !isLocator(utxo.key_index)) {
             return false;
           }
 
@@ -171,6 +196,13 @@ module.exports = (args, cbk) => {
           }
 
           if (!isSafeInteger(swap.tokens) || swap.tokens <= 0) {
+            return false;
+          }
+
+          const changeScript = swap.change_output_script;
+
+          // Swap change can go to a shared address other than the default
+          if (changeScript !== undefined && !isP2tr(changeScript)) {
             return false;
           }
 
@@ -210,41 +242,83 @@ module.exports = (args, cbk) => {
 
       // The swap utxos are only cosigned away once the swap is paid
       checkPaid: ['getInvoice', ({getInvoice}, cbk) => {
+        // A payment pending its final settlement can still be reclaimed
         if (!getInvoice.is_confirmed) {
           return cbk([425, 'ExpectedPaidSwapToSignSettlement']);
+        }
+
+        const received = getInvoice.received_mtokens;
+
+        // Only the settled payments are received
+        if (isBelow(received, getInvoice.mtokens)) {
+          return cbk([400, 'ExpectedFullSwapPaymentToSignSettlement']);
         }
 
         return cbk();
       }],
 
-      // Get the shared address client public key
-      getKey: ['checkPaid', ({}, cbk) => {
-        return getPublicKey({
-          family: args.key_family,
-          index: args.key_index,
+      // Get the shared address client public keys of the swap utxos
+      getKeys: ['checkPaid', ({}, cbk) => {
+        return getSharedAddressKeys({
+          key_family: args.key_family,
+          key_index: args.key_index,
           lnd: args.lnd,
+          utxos: flatten(args.swaps.map(n => n.utxos)),
         },
         cbk);
       }],
 
-      // Derive the shared address that the utxos were sent to
-      address: ['getKey', asyncify(({getKey}) => {
-        try {
-          const address = sharedAddressScript({
-            client_public_key: getKey.public_key,
-            expiry: args.expiry,
-            network: args.network,
-            server_public_key: args.service_public_key,
-          });
+      // Derive the shared addresses that the swap utxos were sent to
+      derived: ['getKeys', asyncify(({getKeys}) => {
+        // Derive the shared address of a client key
+        const derive = key => sharedAddressScript({
+          client_public_key: key,
+          expiry: args.expiry,
+          network: args.network,
+          server_public_key: args.service_public_key,
+        });
 
+        try {
           return {
-            output_script: address.output_script,
-            root_hash: address.root_hash,
+            address: derive(getKeys.public_key),
+            utxos: getKeys.utxos.map(n => derive(n.public_key)),
           };
         } catch (err) {
           throw [400, 'FailedToDeriveSharedAddressToSignSettlement', {err}];
         }
       })],
+
+      // The shared address of every swap utxo, keyed by outpoint
+      address: ['derived', 'getKeys', ({derived, getKeys}, cbk) => {
+        const utxos = flatten(args.swaps.map(n => n.utxos));
+
+        const byUtxo = utxos.reduce((sum, utxo, i) => {
+          sum[outpoint(utxo).toLowerCase()] = {
+            key_family: getKeys.utxos[i].key_family,
+            key_index: getKeys.utxos[i].key_index,
+            output_script: derived.utxos[i].output_script,
+            root_hash: derived.utxos[i].root_hash,
+          };
+
+          return sum;
+        },
+        {});
+
+        const scripts = derived.utxos.map(n => n.output_script);
+
+        // Swap change addresses are client addresses too
+        const changes = args.swaps
+          .map(n => n.change_output_script)
+          .filter(n => !!n);
+
+        const known = [derived.address.output_script, ...scripts, ...changes];
+
+        return cbk(null, {
+          output_script: derived.address.output_script,
+          scripts: known.map(n => n.toLowerCase()),
+          utxos: byUtxo,
+        });
+      }],
 
       // Get the unsigned sweep transaction out of the PSBT
       sweep: ['checkPaid', asyncify(({}) => {
@@ -315,7 +389,7 @@ module.exports = (args, cbk) => {
 
           const prevout = args.prevouts[prevouts.indexOf(id)];
 
-          if (prevout.script !== address.output_script) {
+          if (!isSameScript(prevout.script, address.utxos[id].output_script)) {
             return false;
           }
 
@@ -350,7 +424,8 @@ module.exports = (args, cbk) => {
         {});
 
         const isUnknownUtxo = prevout => {
-          if (prevout.script !== address.output_script) {
+          // Hex case does not change the script
+          if (!address.scripts.includes(prevout.script.toLowerCase())) {
             return false;
           }
 
@@ -361,22 +436,41 @@ module.exports = (args, cbk) => {
           return cbk([400, 'UnexpectedUnknownUtxoInCoopSettlement']);
         }
 
-        // Swaps with utxos in the sweep get change back to the address
+        // Swaps with utxos in the sweep get change back to a shared address
         const sweptSwaps = inputs
           .map(n => swapsByUtxo[n])
           .filter(n => !!n)
           .filter((swap, i, swaps) => swaps.indexOf(swap) === i);
 
-        const change = sweptSwaps.reduce((sum, swap) => {
-          return sum + sumOf(swap.utxos) - swap.tokens;
+        // Change to the same shared address is paid in a single output
+        const changes = sweptSwaps.reduce((sum, swap) => {
+          const change = sumOf(swap.utxos) - swap.tokens;
+          const changeTo = swap.change_output_script || address.output_script;
+
+          const script = changeTo.toLowerCase();
+
+          sum[script] = (sum[script] || 0) + change;
+
+          return sum;
         },
-        0);
+        {});
 
-        const isChange = ({script, tokens}) => {
-          return script === address.output_script && tokens === change;
-        };
+        const missing = keys(changes).find(script => {
+          const change = changes[script];
 
-        if (!!change && !sweep.outputs.find(isChange)) {
+          // Exit early when there is no change to the address
+          if (!change) {
+            return false;
+          }
+
+          const output = {script, tokens: change};
+
+          return !sweep.outputs.find(n => isChange(n, output));
+        });
+
+        if (!!missing) {
+          const change = changes[missing];
+
           return cbk([400, 'ExpectedChangeToSharedAddress', {change}]);
         }
 
@@ -405,21 +499,26 @@ module.exports = (args, cbk) => {
         ({address, outpoints, spends, sweep}, cbk) =>
       {
         return asyncMapSeries(args.nonces, (utxo, cbk) => {
+          const id = outpoint(utxo).toLowerCase();
+
           const {hash} = v1HashToSign({
             spends,
             sighash: sighashDefault,
             transaction: sweep.transaction,
-            vin: outpoints.inputs.indexOf(outpoint(utxo).toLowerCase()),
+            vin: outpoints.inputs.indexOf(id),
           });
+
+          // The utxo is signed with the key of its shared address
+          const shared = address.utxos[id];
 
           return partialSignSharedAddress({
             hash,
-            key_family: args.key_family,
-            key_index: args.key_index,
+            key_family: shared.key_family,
+            key_index: shared.key_index,
             lnd: args.lnd,
             nonce: utxo.nonce,
-            output_script: address.output_script,
-            root_hash: address.root_hash,
+            output_script: shared.output_script,
+            root_hash: shared.root_hash,
             service_public_key: args.service_public_key,
           },
           cbk);

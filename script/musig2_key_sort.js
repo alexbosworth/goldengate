@@ -1,6 +1,6 @@
 const compressedPublicKeyHexLength = 66;
 const {isArray} = Array;
-const isHex = n => /^[0-9A-F]*$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]*$/i.test(n);
 
 /** Sort public keys into BIP 327 MuSig2 key sort order
 

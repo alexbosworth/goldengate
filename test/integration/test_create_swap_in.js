@@ -47,6 +47,7 @@ const maxCltvDelta = 60;
 const maxSwapTokens = 1e6;
 const minSwapTokens = 25e4;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const outpoint = n => `${n.transaction_id}:${n.transaction_vout}`;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
@@ -188,12 +189,18 @@ test(`Create swap in`, async () => {
     const height = await getHeight({lnd: client.lnd});
 
     const swap = await createSwapIn({
+      expiry,
       metadata,
       service,
       utxos,
       fee: quote.fee,
+      key_family: family,
+      key_index: clientKey.index,
+      lnd: client.lnd,
       max_timeout_height: height.current_block_height + maxCltvDelta,
+      new_key_family: newKeyFamily,
       request: invoice.request,
+      service_public_key: address.service_public_key,
     });
 
     const [request] = swapServer.requests.serverStaticAddressLoopIn;
@@ -208,6 +215,13 @@ test(`Create swap in`, async () => {
     equal(bufferAsHex(request.swap_hash), invoice.id, 'Got the swap hash');
     equal(request.swap_invoice, invoice.request, 'Got the swap invoice');
     equal(swap.id, invoice.id, 'Swap hash is the invoice hash');
+    equal(swap.change_key_family, newKeyFamily, 'Change key is a new key');
+
+    equal(
+      bufferAsHex(request.change_output.static_address.pk_script),
+      swap.change_output_script,
+      'Service sends swap change to the new shared address'
+    );
     equal(swap.tokens, tokens, 'Swap is for the swap tokens');
 
     // Sign the HTLC transactions that the service can publish
@@ -217,6 +231,7 @@ test(`Create swap in`, async () => {
       network,
       service,
       utxos,
+      change_output_script: swap.change_output_script,
       fallbacks: swap.fallbacks,
       id: swap.id,
       key_family: family,
@@ -262,8 +277,9 @@ test(`Create swap in`, async () => {
 
     const htlcTx = componentsOfTransaction({transaction: extreme.transaction});
 
+    // The HTLC transaction change goes to a new shared address
     const changeVout = htlcTx.outputs.findIndex(output => {
-      return output.script === shared.output_script;
+      return output.script === swap.change_output_script;
     });
 
     const htlcVout = htlcTx.outputs.findIndex(output => {
@@ -277,7 +293,7 @@ test(`Create swap in`, async () => {
     equal(
       htlcTx.outputs[changeVout].tokens,
       sumOf(utxos) - tokens,
-      'HTLC transaction change goes back to the shared address'
+      'HTLC transaction change goes to the new shared address'
     );
 
     // The service claims the HTLC with the preimage of the swap payment
@@ -319,7 +335,7 @@ test(`Create swap in`, async () => {
       }
     });
 
-    // The swap utxos are spent and the HTLC transaction change is left
+    // The swap utxos are spent by the HTLC transaction
     await asyncRetry({interval, times}, async () => {
       const {utxos} = await getSharedUtxos({
         network,
@@ -329,16 +345,24 @@ test(`Create swap in`, async () => {
       });
 
       // The client sees the HTLC transaction spend the swap utxos
-      if (utxos.some(n => n.transaction_id === funding.id)) {
+      if (!!utxos.length) {
         throw new Error('ExpectedSwapUtxosSpentByHtlcTransaction');
       }
-
-      deepEqual(
-        utxos.map(outpoint),
-        [outpoint({transaction_id: extreme.id, transaction_vout: changeVout})],
-        'The HTLC transaction change is the only utxo left'
-      );
     });
+
+    // The HTLC transaction change is at the new shared address
+    const change = await getSharedUtxos({
+      network,
+      address: swap.change_address,
+      lnd: client.lnd,
+      min_height: start.current_block_height,
+    });
+
+    deepEqual(
+      change.utxos.map(outpoint),
+      [outpoint({transaction_id: extreme.id, transaction_vout: changeVout})],
+      'The HTLC transaction change is the only utxo at the new address'
+    );
   } catch (err) {
     equal(err, null, 'Expected no error');
   } finally {

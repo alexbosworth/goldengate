@@ -13,7 +13,7 @@ const curveOrderLow = 'baaedce6af48a03bbfd25e8cd0364141';
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const {isArray} = Array;
 const isCompressed = true;
-const isHex = n => /^[0-9A-F]*$/i.test(n);
+const isHex = n => typeof n === 'string' && /^[0-9A-F]*$/i.test(n);
 const listTag = 'KeyAgg list';
 
 /** Aggregate public keys in the order given into a BIP 327 MuSig2 key

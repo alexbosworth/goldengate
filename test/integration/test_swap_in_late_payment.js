@@ -41,6 +41,7 @@ const maturity = 100;
 const {max} = Math;
 const maxCltvDelta = 60;
 const network = 'btcregtest';
+const newKeyFamily = 42061;
 const preimage = Buffer.alloc(32).toString('hex');
 const size = 2;
 const standardFeeRate = 'standard';
@@ -166,13 +167,19 @@ test(`Swap in paid late`, async () => {
       });
 
       const swap = await createSwapIn({
+        expiry,
         metadata,
         service,
         utxos,
         fee: swapFee,
+        key_family: family,
+        key_index: clientKey.index,
+        lnd: client.lnd,
         max_timeout_height: height.current_block_height + maxCltvDelta,
+        new_key_family: newKeyFamily,
         public_key: key.public_key,
         request: invoice.request,
+        service_public_key: address.service_public_key,
       });
 
       await signSwapInServiceFallback({
@@ -181,6 +188,7 @@ test(`Swap in paid late`, async () => {
         network,
         service,
         utxos,
+        change_output_script: swap.change_output_script,
         fallbacks: swap.fallbacks,
         id: swap.id,
         key_family: family,
@@ -305,12 +313,17 @@ test(`Swap in paid late`, async () => {
       'The refund of an HTLC that the service claimed is invalid'
     );
 
-    const claimedSwap = await getInvoice({
-      id: claimed.swap.id,
-      lnd: client.lnd,
-    });
+    // The client is paid for a claimed HTLC, once the payment fully settles
+    await asyncRetry({interval, times}, async () => {
+      const claimedSwap = await getInvoice({
+        id: claimed.swap.id,
+        lnd: client.lnd,
+      });
 
-    equal(claimedSwap.is_confirmed, true, 'Client is paid for a claimed HTLC');
+      if (!claimedSwap.is_confirmed) {
+        throw new Error('ExpectedClientPaidForClaimedSwap');
+      }
+    });
 
     // The client refunds the HTLC of the second swap before it is paid
     await broadcastTransaction({
@@ -351,12 +364,17 @@ test(`Swap in paid late`, async () => {
       'The claim of an HTLC that the client refunded is invalid'
     );
 
-    const refundedSwap = await getInvoice({
-      id: refunded.swap.id,
-      lnd: client.lnd,
-    });
+    // The client is paid for a refund too, once the payment fully settles
+    await asyncRetry({interval, times}, async () => {
+      const refundedSwap = await getInvoice({
+        id: refunded.swap.id,
+        lnd: client.lnd,
+      });
 
-    equal(refundedSwap.is_confirmed, true, 'Client is paid for a refund too');
+      if (!refundedSwap.is_confirmed) {
+        throw new Error('ExpectedClientPaidForRefundedSwap');
+      }
+    });
   } catch (err) {
     equal(err, null, 'Expected no error');
   } finally {

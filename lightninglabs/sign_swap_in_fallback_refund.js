@@ -19,9 +19,10 @@ const dustTokens = 546;
 const emptyScript = '';
 const {isArray} = Array;
 const isFeeRate = n => Number.isFinite(n) && n > 0;
-const isHash = n => !!n && /^[0-9A-F]{64}$/i.test(n);
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
 const {isInteger} = Number;
-const isPublicKey = n => !!n && /^0[2-3][0-9A-F]{64}$/i.test(n);
+const isKey = n => typeof n === 'string' && /^0[2-3][0-9A-F]{64}$/i.test(n);
+const isLocator = n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
 const {isSafeInteger} = Number;
 const maxLocktimeHeight = 499999999;
 const maxTokens = 21e14;
@@ -107,11 +108,11 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedSwapHashForSwapInFallbackRefund']);
         }
 
-        if (!isInteger(args.key_family)) {
+        if (!isLocator(args.key_family)) {
           return cbk([400, 'ExpectedKeyFamilyForSwapInFallbackRefund']);
         }
 
-        if (!isInteger(args.key_index)) {
+        if (!isLocator(args.key_index)) {
           return cbk([400, 'ExpectedKeyIndexForSwapInFallbackRefund']);
         }
 
@@ -123,7 +124,7 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedKnownNetworkForSwapInFallbackRefund']);
         }
 
-        if (!isPublicKey(args.service_public_key)) {
+        if (!isKey(args.service_public_key)) {
           return cbk([400, 'ExpectedServiceKeyForSwapInFallbackRefund']);
         }
 
