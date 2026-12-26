@@ -21,6 +21,9 @@ const vRatio = 4;
 
 /** Build a refund transaction to claim funds back from a swap
 
+  The fee rate has no maximum: the refund output is the tokens that are left
+  after the fee, and the fee can be all of the tokens
+
   {
     block_height: <Timelock Block Height Number>
     fee_tokens_per_vbyte: <Fee Per Virtual Byte Token Rate Number>

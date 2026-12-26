@@ -45,6 +45,18 @@ const makeRequest = ({outspends}) => {
   };
 };
 
+// A fake LND that does not support chain spend notifications
+const unsupportedLnd = () => makeLnd({
+  failures: [{
+    details: 'unknown service chainrpc.ChainNotifier',
+    method: 'registerSpendNtfn',
+    type: 'chain',
+  }],
+});
+
+// A fake LND object that has no methods for chain notifications
+const noChainLnd = () => ({...makeLnd({}), chain: undefined});
+
 const makeArgs = overrides => {
   const args = {
     network,
@@ -90,24 +102,54 @@ const tests = [
     description: 'A failure to get the spend is emitted as an error',
     error: [503, 'UnexpectedStatusCodeGettingSpend'],
   },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        chain: {blocks: [{}, {transactions: [transaction]}], height: 199},
+      }),
+      min_height: 100,
+      output_script: outputScript,
+      request: ({}, cbk) => cbk(null, {statusCode: 503}),
+    }),
+    description: 'The request function is not used when lnd gives the spend',
+    expected: {transaction, height: 200, vin: 0},
+  },
+  {
+    args: makeArgs({
+      lnd: unsupportedLnd(),
+      min_height: 100,
+      output_script: outputScript,
+    }),
+    description: 'The request function is used when lnd fails to notify',
+    expected: {transaction},
+  },
+  {
+    args: makeArgs({
+      lnd: noChainLnd(),
+      min_height: 100,
+      output_script: outputScript,
+    }),
+    description: 'The request function is used when lnd has no notifier',
+    expected: {transaction},
+  },
 ];
 
 tests.forEach(({args, description, error, expected}) => {
   return test(description, (t, end) => {
     const sub = subscribeToSpend(args);
 
-    sub.on('confirmation', confirmation => {
-      sub.removeAllListeners();
-
-      deepEqual(confirmation, expected, 'Got expected confirmation');
-
-      return end();
-    });
-
     sub.on('error', err => {
       sub.removeAllListeners();
 
       deepEqual(err, error, 'Got expected error');
+
+      return end();
+    });
+
+    sub.on('confirmation', confirmation => {
+      sub.removeAllListeners();
+
+      deepEqual(confirmation, expected, 'Got expected confirmation');
 
       return end();
     });

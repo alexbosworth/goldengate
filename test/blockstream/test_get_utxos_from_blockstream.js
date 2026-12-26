@@ -56,6 +56,15 @@ const tests = [
     args: {
       address: 'address',
       network: 'btc',
+      request: ({}, cbk) => cbk(null, {statusCode: 200}, [null]),
+    },
+    description: 'A UTXO is expected in the UTXOs from Blockstream',
+    error: [503, 'ExpectedUtxoInBlockstreamApiResponse'],
+  },
+  {
+    args: {
+      address: 'address',
+      network: 'btc',
       request: ({}, cbk) => cbk(null, {statusCode: 200}, [{}]),
     },
     description: 'A transaction id is required for a UTXO',

@@ -11,6 +11,8 @@ const tickDelayMs = 20;
 
 /** Subscribe to the spend of an outpoint
 
+  The request function is used when there is no lnd or lnd cannot notify
+
   {
     [lnd]: <Authenticated LND API Object>
     min_height: <Starting Height To Watch for Spend Number>
@@ -31,21 +33,25 @@ const tickDelayMs = 20;
   <Event Emitter Object>
 */
 module.exports = args => {
-  // Exit early when using an LND chain spend notifier
+  // Subscribe to the chain spend notifier of lnd
+  const notifier = () => subscribeToChainSpend({
+    lnd: args.lnd,
+    min_height: args.min_height,
+    output_script: args.output_script,
+    transaction_id: args.transaction_id,
+    transaction_vout: args.transaction_vout,
+  });
+
+  // Exit early when lnd is the only source of the spend
   if (!args.request) {
-    return subscribeToChainSpend({
-      lnd: args.lnd,
-      min_height: args.min_height,
-      output_script: args.output_script,
-      transaction_id: args.transaction_id,
-      transaction_vout: args.transaction_vout,
-    });
-  };
+    return notifier();
+  }
 
   const emitter = new EventEmitter();
   let lastAttempt = Number();
 
-  asyncWhilst(
+  // Ask the API for the spend while there are confirmation listeners
+  const poll = () => asyncWhilst(
     cbk => {
       const timer = setTimeout(() => {
         return cbk(null, !!emitter.listenerCount('confirmation'));
@@ -87,6 +93,38 @@ module.exports = args => {
     },
     cbk => emitter.removeAllListeners()
   );
+
+  // Exit early when the API is the only source of the spend
+  if (!args.lnd) {
+    poll();
+
+    return emitter;
+  }
+
+  try {
+    const sub = notifier();
+
+    sub.on('confirmation', spend => emitter.emit('confirmation', spend));
+
+    // The API is asked for the spend when lnd fails to notify of it
+    sub.once('error', () => {
+      sub.removeAllListeners();
+
+      return poll();
+    });
+
+    emitter.on('removeListener', () => {
+      // Exit early when there are still listeners for the spend
+      if (!!emitter.listenerCount('confirmation')) {
+        return;
+      }
+
+      return sub.removeAllListeners();
+    });
+  } catch (err) {
+    // An lnd that cannot be subscribed to leaves the spend to the API
+    poll();
+  }
 
   return emitter;
 };

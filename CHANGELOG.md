@@ -1,5 +1,10 @@
 # Versions
 
+## 19.1.0
+
+- `createSwapOut`: Add `max_deposit` and `max_fee` to limit the deposit and
+    the fee that the payment requests of the service ask for
+
 ## 19.0.0
 
 - `deriveNewSharedAddress`: Add method to make a new shared address with the

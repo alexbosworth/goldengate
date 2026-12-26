@@ -11,6 +11,9 @@ const statusCode = 200;
 const txid = Buffer.alloc(32).toString('hex');
 const witness = '00';
 
+// A fake request that answers with transactions
+const respondWith = txs => ({}, cbk) => cbk(null, {statusCode}, txs);
+
 const tests = [
   {
     args: {},
@@ -82,6 +85,33 @@ const tests = [
     },
     description: 'Expected transaction status returned from request',
     error: [503, 'ExpectedTransactionStatusInBlockstreamTx'],
+  },
+  {
+    args: {
+      address,
+      network,
+      request: respondWith([{txid, status: {}, vin: []}]),
+    },
+    description: 'Expected array of outputs returned from request',
+    error: [503, 'ExpectedArrayOfOutputsInTxFromBlockstream'],
+  },
+  {
+    args: {
+      address,
+      network,
+      request: respondWith([{txid, status: {}, vin: [null], vout: []}]),
+    },
+    description: 'Expected inputs in the array of inputs from request',
+    error: [503, 'ExpectedInputsInTxFromBlockstream'],
+  },
+  {
+    args: {
+      address,
+      network,
+      request: respondWith([{txid, status: {}, vin: [], vout: [null]}]),
+    },
+    description: 'Expected outputs in the array of outputs from request',
+    error: [503, 'ExpectedOutputsInTxFromBlockstream'],
   },
   {
     args: {

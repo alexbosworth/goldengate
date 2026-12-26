@@ -3,6 +3,8 @@ const {returnResult} = require('asyncjs-util');
 
 const {apis} = require('./conf/blockstream-info');
 
+const {isSafeInteger} = Number;
+
 /** Get chain tip height from blockstream
 
   {
@@ -55,7 +57,8 @@ module.exports = ({network, request}, cbk) => {
 
           const height = Number(res);
 
-          if (isNaN(height)) {
+          // A chain tip height is a whole number that is not negative
+          if (!isSafeInteger(height) || height < 0) {
             return cbk([503, 'UnexpectedHeightValueInChainTipHeightResponse']);
           }
 

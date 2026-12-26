@@ -60,5 +60,5 @@
     "integration-tests": "node test/integration",
     "test": "node --experimental-test-coverage --test test/blockstream/*.js test/chain/*.js test/funding/*.js test/grpc/*.js test/lightninglabs/*.js test/script/*.js test/service/*.js test/taproot/*.js test/transactions/*.js"
   },
-  "version": "19.0.0"
+  "version": "19.1.0"
 }

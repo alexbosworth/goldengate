@@ -6,6 +6,7 @@ const expectedScheme = 'LSAT';
 const {isArray} = Array;
 const macaroonKey = 'macaroon';
 const makeArray = val => Array.isArray(val) ? val : [val];
+const maxAuthLength = 16384;
 const requestKey = 'invoice';
 
 /** Parse payment metadata
@@ -30,6 +31,11 @@ module.exports = ({metadata}) => {
   }
 
   const [auth] = metadata;
+
+  // Exit early when the auth header is long, parsing time grows as its square
+  if (typeof auth !== 'string' || auth.length > maxAuthLength) {
+    return {};
+  }
 
   try {
     parse(auth);

@@ -2,23 +2,43 @@ const {deepEqual} = require('node:assert').strict;
 const {rejects} = require('node:assert').strict;
 const test = require('node:test');
 
+const {idForTransaction} = require('@alexbosworth/blockchain');
+const {transactionFromComponents} = require('@alexbosworth/blockchain');
+
 const {getSpendFromBlockstream} = require('./../../blockstream');
 
-const emptyTx = '01000000000000000000';
-const spendTxId = Buffer.alloc(32, 1).toString('hex');
-const txId = Buffer.alloc(32).toString('hex');
+const maxSequence = 0xffffffff;
+const txId = Buffer.alloc(32, 171).toString('hex');
 
-const makeRequest = ({err, response, transaction}) => {
+// Make a transaction that spends an output of the transaction
+const spendOf = vout => transactionFromComponents({
+  inputs: [{vout, id: txId, script: String(), sequence: maxSequence}],
+  locktime: 0,
+  outputs: [],
+  version: 1,
+}).transaction;
+
+const otherSpend = spendOf(1);
+const spend = spendOf(0);
+
+const otherSpendTxId = idForTransaction({transaction: otherSpend}).id;
+const spendTxId = idForTransaction({transaction: spend}).id;
+
+// A fake request for a confirmed spend and its raw spending transaction
+const makeRequest = ({err, response, spender, transaction}) => {
+  const id = spender || spendTxId;
+
   return ({url}, cbk) => {
-    switch (url) {
+    // Transaction ids in a url can be in uppercase hex
+    switch (url.toLowerCase()) {
       case `https://blockstream.info/api/tx/${txId}/outspend/0`:
         return cbk(null, {statusCode: 200}, {
           spent: true,
           status: {confirmed: true},
-          txid: spendTxId,
+          txid: id,
         });
 
-      case `https://blockstream.info/api/tx/${spendTxId}/hex`:
+      case `https://blockstream.info/api/tx/${id.toLowerCase()}/hex`:
         return cbk(err, response, transaction);
 
       default:
@@ -30,7 +50,7 @@ const makeRequest = ({err, response, transaction}) => {
 const makeArgs = overrides => {
   const args = {
     network: 'btc',
-    request: makeRequest({response: {statusCode: 200}, transaction: emptyTx}),
+    request: makeRequest({response: {statusCode: 200}, transaction: spend}),
     transaction_id: txId,
     transaction_vout: 0,
   };
@@ -62,8 +82,28 @@ const tests = [
     error: [400, 'ExpectedTransactionIdToGetSpend'],
   },
   {
+    args: makeArgs({transaction_id: txId.slice(2)}),
+    description: 'A transaction id of 32 bytes is expected',
+    error: [400, 'ExpectedTransactionIdToGetSpend'],
+  },
+  {
+    args: makeArgs({transaction_id: Buffer.alloc(32)}),
+    description: 'A transaction id hex string is expected',
+    error: [400, 'ExpectedTransactionIdToGetSpend'],
+  },
+  {
     args: makeArgs({transaction_vout: undefined}),
     description: 'A transaction output index is expected',
+    error: [400, 'ExpectedTransactionOutputIndexToGetSpend'],
+  },
+  {
+    args: makeArgs({transaction_vout: '0'}),
+    description: 'A transaction output index number is expected',
+    error: [400, 'ExpectedTransactionOutputIndexToGetSpend'],
+  },
+  {
+    args: makeArgs({transaction_vout: -1}),
+    description: 'A transaction output index that is not negative is expected',
     error: [400, 'ExpectedTransactionOutputIndexToGetSpend'],
   },
   {
@@ -154,9 +194,46 @@ const tests = [
     error: [503, 'ExpectedRawTransactionInSpendResponse'],
   },
   {
+    args: makeArgs({
+      request: makeRequest({
+        response: {statusCode: 200},
+        transaction: otherSpend,
+      }),
+    }),
+    description: 'The raw transaction of the spending transaction is expected',
+    error: [503, 'ExpectedSpendingTransactionInSpendResponse'],
+  },
+  {
+    args: makeArgs({
+      request: makeRequest({
+        response: {statusCode: 200},
+        spender: otherSpendTxId,
+        transaction: otherSpend,
+      }),
+    }),
+    description: 'A spending transaction that spends the output is expected',
+    error: [503, 'ExpectedSpendOfOutputInSpendingTransaction'],
+  },
+  {
     args: makeArgs({}),
     description: 'Get the spending transaction',
-    expected: {transaction: emptyTx},
+    expected: {transaction: spend},
+  },
+  {
+    args: makeArgs({transaction_id: txId.toUpperCase()}),
+    description: 'Get the spending transaction of an uppercase transaction id',
+    expected: {transaction: spend},
+  },
+  {
+    args: makeArgs({
+      request: makeRequest({
+        response: {statusCode: 200},
+        spender: spendTxId.toUpperCase(),
+        transaction: spend,
+      }),
+    }),
+    description: 'Get a spending transaction that has an uppercase id',
+    expected: {transaction: spend},
   },
 ];
 

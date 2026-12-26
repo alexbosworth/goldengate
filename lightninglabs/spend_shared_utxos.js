@@ -53,6 +53,9 @@ const txVersion = 2;
 
   A utxo without a key family or key index is at the default shared address
 
+  The fee rate has no maximum: without `tokens` the fee can be all of the utxo
+  tokens over the dust limit, and with `tokens` it can be all of the change
+
   {
     utxos: [{
       [key_family]: <Utxo Shared Address Client Key Family Number>

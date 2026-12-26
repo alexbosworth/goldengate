@@ -1,6 +1,7 @@
 const {createHash} = require('crypto');
 
 const bip65Encode = require('bip65').encode;
+const {isPointCompressed} = require('tiny-secp256k1');
 const {OP_1} = require('bitcoin-ops');
 const {OP_CHECKLOCKTIMEVERIFY} = require('bitcoin-ops');
 const {OP_CHECKSEQUENCEVERIFY} = require('bitcoin-ops');
@@ -15,8 +16,11 @@ const getPublicKey = require('./get_public_key');
 
 const encodeNumber = number => encodeScriptNumber({number}).encoded;
 const hexAsBuffer = hex => !!hex ? Buffer.from(hex, 'hex') : undefined;
+const isHash = n => typeof n === 'string' && /^[0-9A-F]{64}$/i.test(n);
+const isKey = n => typeof n === 'string' && /^0[2-3][0-9A-F]{64}$/i.test(n);
 const pubKey = key => getPublicKey({private_key: key}).public_key;
 const ripemd160 = buffer => createHash('ripemd160').update(buffer).digest();
+const secretByteLength = 32;
 const sha256 = preimage => createHash('sha256').update(preimage).digest('hex');
 const shortKey = hexPublicKey => hexPublicKey.slice(2);
 
@@ -27,10 +31,10 @@ const shortKey = hexPublicKey => hexPublicKey.slice(2);
 
   {
     [claim_private_key]: <Claim Private Key Hex String>
-    [claim_public_key]: <Claim Public Key Hex String>
+    [claim_public_key]: <Claim Compressed Public Key Hex String>
     [hash]: <Preimage Hash Hex String>
     [refund_private_key]: <Refund Private Key Hex String>
-    [refund_public_key]: <Refund Public Key Hex String>
+    [refund_public_key]: <Refund Compressed Public Key Hex String>
     [secret]: <Preimage Hex String>
     timeout: <CLTV Timeout Height Number>
   }
@@ -63,6 +67,28 @@ module.exports = args => {
 
   if (!args.timeout) {
     throw new Error('ExpectedSwapTimeoutExpirationCltvForSwapScriptBranches');
+  }
+
+  // Only a point on the curve has a private key that can sign for it
+  const isValidKey = key => isKey(key) && isPointCompressed(hexAsBuffer(key));
+
+  // A leaf with a key that is not 32 bytes takes any signature
+  if (!!args.claim_public_key && !isValidKey(args.claim_public_key)) {
+    throw new Error('ExpectedCompressedClaimPublicKeyForSwapScriptBranches');
+  }
+
+  // The script expects a preimage of the same size as the hash
+  if (!!args.hash && !isHash(args.hash)) {
+    throw new Error('ExpectedValidPreimageHashForSwapScriptBranches');
+  }
+
+  if (!!args.refund_public_key && !isValidKey(args.refund_public_key)) {
+    throw new Error('ExpectedCompressedRefundPublicKeyForSwapScriptBranches');
+  }
+
+  // A secret that is not 32 bytes is not a preimage that the script takes
+  if (!!args.secret && hexAsBuffer(args.secret).length !== secretByteLength) {
+    throw new Error('ExpectedValidSecretForSwapScriptBranches');
   }
 
   const claimPrivKey = hexAsBuffer(args.claim_private_key);

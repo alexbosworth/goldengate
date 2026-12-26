@@ -16,6 +16,9 @@ const privateKey = '4af38565a8bb19480057f375400105fcfb3b6534c32fbc1039df49642101
 const publicKey = '039a52e5049486097409dc92b476a0c72fcc24021d2c7d3bbf91789745041a488a';
 const secret = 'bdb8e03b149a48e3c706663b8cee7c7590bee386d5d8b5620fd504c848437e6e';
 
+// The refund key of the swap script that claims are made for
+const refundPublicKey = '031cb9fba5d8cbc3dad06185e49de60fac484944c3c12682b604e0261b5375d3bf';
+
 const derAsCompact = der => {
   const sequence = derValue(hexAsBuffer(der));
 
@@ -169,7 +172,7 @@ tests.forEach(({args, description, error, expected}) => {
     if (args.witness_script === true) {
       const {script} = swapScriptV2({
         claim_private_key: privateKey,
-        refund_public_key: Buffer.alloc(33, 3).toString('hex'),
+        refund_public_key: refundPublicKey,
         secret: Buffer.alloc(32).toString('hex'),
         timeout: 1571879,
       });

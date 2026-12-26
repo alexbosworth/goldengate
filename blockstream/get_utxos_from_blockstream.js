@@ -68,6 +68,11 @@ module.exports = ({address, network, request}, cbk) => {
             return cbk([503, 'ExpectedArrayOfUtxosInBlockstreamApiResponse']);
           }
 
+          // A utxo that is missing cannot have its details read
+          if (utxos.some(n => !n)) {
+            return cbk([503, 'ExpectedUtxoInBlockstreamApiResponse']);
+          }
+
           if (!!utxos.find(({txid}) => !txid)) {
             return cbk([503, 'ExpectedTransactionIdForUtxoInResponse']);
           }

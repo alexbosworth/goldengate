@@ -11,6 +11,9 @@ const ver = 'v0';
 
   For fetch, pass a function like the native `fetch` that returns a URL
 
+  Use an `https://` socket: requests carry the paid authentication token, and
+  over `http://` they can be read and changed on the way to the service
+
   {
     fetch: <Fetch Function>
     socket: <Custom Socket String>

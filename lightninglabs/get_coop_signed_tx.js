@@ -14,8 +14,12 @@ const bufferAsHex = buffer => buffer.toString('hex');
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const {isArray} = Array;
 const {isBuffer} = Buffer;
+const noAuthMetadata = {get: () => [String()]};
 
 /** Get a cooperative signed sweep transaction for a Taproot MuSig2 sweep
+
+  The fee rate has no maximum: a fee that would leave less than 1,092 tokens
+  reduces the sweep output to 1,092 tokens and pays the rest as the fee
 
   {
     fee_tokens_per_vbyte: <Chain Fee Tokens Per VByte Number>
@@ -24,6 +28,7 @@ const {isBuffer} = Buffer;
     key_family: <Signing Key Family Number>
     key_index: <Signing Key Family Number>
     lnd: <Authenticated LND API Object>
+    [metadata]: <Authentication Metadata Object>
     network: <Network Name String>
     output_script: <Output Script Hex String>
     public_keys: [<Top Level Public Key Hex String>]
@@ -119,18 +124,6 @@ module.exports = (args, cbk) => {
         return cbk();
       },
 
-      // Start a group signing session for the sweep
-      begin: ['validate', ({}, cbk) => {
-        return beginGroupSigningSession({
-          lnd: args.lnd,
-          key_family: args.key_family,
-          key_index: args.key_index,
-          public_keys: args.public_keys,
-          root_hash: args.root_hash,
-        },
-        cbk);
-      }],
-
       // Assemble the PSBT to submit to the server
       unsigned: ['validate', asyncify(({}) => {
         try {
@@ -152,8 +145,30 @@ module.exports = (args, cbk) => {
         }
       })],
 
+      // Start a group signing session, only when there is a sweep to sign
+      begin: ['unsigned', ({}, cbk) => {
+        return beginGroupSigningSession({
+          lnd: args.lnd,
+          key_family: args.key_family,
+          key_index: args.key_index,
+          public_keys: args.public_keys,
+          root_hash: args.root_hash,
+        },
+        cbk);
+      }],
+
       // Request the partial signature from the server
       request: ['begin', 'unsigned', ({begin, unsigned}, cbk) => {
+        // The open signing session is ended when the request fails
+        const fail = (...error) => {
+          return endGroupSigningSession({id: begin.id, lnd: args.lnd}, () => {
+            return cbk(error);
+          });
+        };
+
+        // A request without metadata is sent without authentication
+        const metadata = args.metadata || noAuthMetadata;
+
         return args.service.muSig2SignSweep({
           nonce: hexAsBuffer(begin.nonce),
           payment_address: hexAsBuffer(args.funding_payment),
@@ -161,22 +176,22 @@ module.exports = (args, cbk) => {
           swap_hash: hexAsBuffer(args.funding_hash),
           sweep_tx_psbt: hexAsBuffer(unsigned.psbt),
         },
-        args.metadata,
+        metadata,
         (err, res) => {
           if (!!err) {
-            return cbk([503, 'UnexpectedErrorGettingCoopSignedTx', {err}]);
+            return fail(503, 'UnexpectedErrorGettingCoopSignedTx', {err});
           }
 
           if (!res) {
-            return cbk([503, 'ExpectedResponseForCoopSignTxRequest']);
+            return fail(503, 'ExpectedResponseForCoopSignTxRequest');
           }
 
           if (!isBuffer(res.nonce)) {
-            return cbk([503, 'ExpectedCoopSignNonceInCoopSignResponse']);
+            return fail(503, 'ExpectedCoopSignNonceInCoopSignResponse');
           }
 
           if (!isBuffer(res.partial_signature)) {
-            return cbk([503, 'ExpectedCoopPartialSigInCoopSignResponse']);
+            return fail(503, 'ExpectedCoopPartialSigInCoopSignResponse');
           }
 
           return cbk(null, {
@@ -199,7 +214,17 @@ module.exports = (args, cbk) => {
           lnd: args.lnd,
           nonces: [request.nonce],
         },
-        cbk);
+        (err, res) => {
+          // Exit early when the sweep is signed, the session stays open
+          if (!err) {
+            return cbk(null, res);
+          }
+
+          // A failure to clean up the session is not an error
+          return endGroupSigningSession({id: begin.id, lnd: args.lnd}, () => {
+            return cbk(err);
+          });
+        });
       }],
 
       // End the group signing session to get a joint signature
@@ -209,7 +234,17 @@ module.exports = (args, cbk) => {
           lnd: args.lnd,
           signatures: [request.signature],
         },
-        cbk);
+        (err, res) => {
+          // Exit early when the signatures are combined, the session is over
+          if (!err) {
+            return cbk(null, res);
+          }
+
+          // A session with signatures that do not combine is still open
+          return endGroupSigningSession({id: begin.id, lnd: args.lnd}, () => {
+            return cbk(err);
+          });
+        });
       }],
 
       // Assemble the signed sweep

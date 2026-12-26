@@ -20,6 +20,9 @@ const sequence = 0;
 
 /** Make a cooperative transaction for a taproot swap
 
+  The fee rate has no maximum: a fee that would leave less than 1,092 tokens
+  reduces the sweep output to 1,092 tokens and pays the rest as the fee
+
   {
     fee_tokens_per_vbyte: <Chain Fee Tokens Per VByte Number>
     network: <Network Name String>

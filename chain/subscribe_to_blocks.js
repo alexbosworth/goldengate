@@ -13,6 +13,7 @@ const tickDelayMs = 20;
 
   Either lnd or request method is required
   A network is required if request method is used
+  The request method is used when there is no lnd or when lnd fails
 
   {
     [delay]: <Poll Delay Milliseconds Number> // default 10 minutes
@@ -42,65 +43,99 @@ module.exports = ({delay, lnd, network, request}) => {
     throw new Error('ExpectedNetworkNameToSubscribeToBlocks');
   }
 
-  let currentHeight;
+  let currentId;
   const emitter = new EventEmitter();
   let lastAttempt = Number();
 
-  if (!!lnd) {
-    const sub = subscribeToBlocks({lnd});
-
-    sub.on('block', ({height, id}) => emitter.emit('block', {height, id}));
-    sub.on('error', err => emitter.emit('error', err));
-
-    emitter.on('removeListener', () => {
-      // Exit early when there are still listeners
-      if (!!emitter && !!emitter.listenerCount('block')) {
-        return;
+  // Poll the API for the chain tip while there are block listeners
+  const poll = () => asyncWhilst(
+    cbk => {
+      return setTimeout(() => {
+        return cbk(null, !!emitter.listenerCount('block'));
+      },
+      tickDelayMs);
+    },
+    cbk => {
+      if (now() - lastAttempt < (delay || requestDelayMs)) {
+        return cbk();
       }
 
-      sub.removeAllListeners();
+      return getChainTip({network, request}, (err, res) => {
+        lastAttempt = now();
 
-      return;
-    });
-  }
+        // An error is only emitted when there are error listeners
+        if (!!err && !!emitter.listenerCount('error')) {
+          emitter.emit('error', err);
+        }
 
-  if (!!request) {
-    asyncWhilst(
-      cbk => {
-        return setTimeout(() => {
-          return cbk(null, !!emitter.listenerCount('block'));
-        },
-        tickDelayMs);
-      },
-      cbk => {
-        if (now() - lastAttempt < (delay || requestDelayMs)) {
+        // Exit early with error
+        if (!!err) {
+          return cbk(err);
+        }
+
+        // Exit early when the tip is unchanged, a reorg changes the block id
+        if (currentId === res.id) {
           return cbk();
         }
 
-        return getChainTip({network, request}, (err, res) => {
-          lastAttempt = now();
+        currentId = res.id;
 
-          // Exit early with error
-          if (!!err) {
-            emitter.emit('error', err);
+        emitter.emit('block', {height: res.height, id: res.id});
 
-            return cbk(err);
-          }
+        return cbk();
+      });
+    },
+    cbk => emitter.removeAllListeners()
+  );
 
-          // Exit early when the block height is unchanged
-          if (currentHeight === res.height) {
-            return cbk();
-          }
+  // Exit early when the API is the only source of blocks
+  if (!lnd) {
+    poll();
 
-          currentHeight = res.height;
+    return emitter;
+  }
 
-          emitter.emit('block', {height: res.height, id: res.id});
+  try {
+    const sub = subscribeToBlocks({lnd});
 
-          return cbk();
-        });
-      },
-      cbk => emitter.removeAllListeners()
-    );
+    sub.on('block', ({height, id}) => {
+      // The API does not repeat the block that lnd gave last
+      currentId = id;
+
+      return emitter.emit('block', {height, id});
+    });
+
+    sub.on('error', err => {
+      // Exit early when the API takes over, the lnd failure is not emitted
+      if (!!request) {
+        sub.removeAllListeners();
+
+        return poll();
+      }
+
+      // Exit early when there are no error listeners
+      if (!emitter.listenerCount('error')) {
+        return;
+      }
+
+      return emitter.emit('error', err);
+    });
+
+    emitter.on('removeListener', () => {
+      // Exit early when there are still listeners
+      if (!!emitter.listenerCount('block')) {
+        return;
+      }
+
+      return sub.removeAllListeners();
+    });
+  } catch (err) {
+    // Without a request function, nothing takes over from an lnd that throws
+    if (!request) {
+      throw err;
+    }
+
+    poll();
   }
 
   return emitter;

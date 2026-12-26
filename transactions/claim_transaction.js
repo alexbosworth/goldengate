@@ -15,6 +15,9 @@ const txVersion = 2;
 
 /** Make a claim transaction for a swap
 
+  The fee rate has no maximum: a fee that would leave less than 1,092 tokens
+  reduces the sweep output to 1,092 tokens and pays the rest as the fee
+
   {
     block_height: <Timelock Block Height Number>
     fee_tokens_per_vbyte: <Fee Per Virtual Byte Token Rate Number>

@@ -38,6 +38,9 @@ const txVersion = 2;
 
 /** Sign a refund of the fallback HTLC of a swap in after the HTLC times out
 
+  The fee rate has no maximum: the fee can be all of the tokens over the dust
+  limit of the refund output
+
   {
     utxos: [{
       tokens: <Utxo Tokens Number>

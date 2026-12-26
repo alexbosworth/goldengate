@@ -5,8 +5,9 @@ const {returnResult} = require('asyncjs-util');
 
 const {apis} = require('./conf/blockstream-info');
 
-const {isArray} = Array;
+const hasMissing = arr => arr.some(n => !n);
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
+const {isArray} = Array;
 const sha256 = preimage => createHash('sha256').update(preimage).digest('hex');
 
 /** Get transactions related to an address from Blockstream
@@ -102,6 +103,19 @@ module.exports = ({address, network, request, script}, cbk) => {
 
           if (!!txs.find(n => !n.status)) {
             return cbk([503, 'ExpectedTransactionStatusInBlockstreamTx']);
+          }
+
+          if (!!txs.find(({vout}) => !isArray(vout))) {
+            return cbk([503, 'ExpectedArrayOfOutputsInTxFromBlockstream']);
+          }
+
+          // An input or output that is missing cannot have its details read
+          if (!!txs.find(({vin}) => hasMissing(vin))) {
+            return cbk([503, 'ExpectedInputsInTxFromBlockstream']);
+          }
+
+          if (!!txs.find(({vout}) => hasMissing(vout))) {
+            return cbk([503, 'ExpectedOutputsInTxFromBlockstream']);
           }
 
           const transactions = txs.map(tx => {

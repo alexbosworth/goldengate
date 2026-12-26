@@ -5,6 +5,7 @@ const test = require('node:test');
 const {beginGroupSigningSession} = require('ln-service');
 const {hashForTree} = require('p2tr');
 const {makeLnd} = require('mock-lnd');
+const {makeRpcError} = require('mock-lnd');
 const {pointFromScalar} = require('tiny-secp256k1');
 const {updateGroupSigningSession} = require('ln-service');
 
@@ -16,6 +17,9 @@ const fundingHash = '2e8aeea80aa054b666bbb268753ce4e1587b3c450046077a3bf8fc4a07c
 const fundingPayment = Buffer.alloc(32, 1).toString('hex');
 const hashToSign = 'd1c13d08d4b04aeaf83e25f32b86b078b16f04c096c42212b2e70d3e90c42c58';
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
+const invalidNonce = 'error registering nonces: error registering other signer public nonce: invalid public nonce point';
+const invalidSignature = 'error combining signatures: error combining partial signature: error combining partial signature: final signature is invalid';
+const metadata = {get: () => []};
 const sweepPsbt = '70736274ff01005202000000010cb9318f1cbe8688e71ca9e61a9b2e361d1fb47adf92ee4152d274f15cca2ebd010000000000000000017a410f0000000000160014362a2872a1c9988ef71c31bb332dfff68d895f0d00000000000103040000000001012b40420f00000000002251205417babb3f2fbe2ae11eea7e61f30dfb25b326c7090002906bc7bb8a61f15ec50000';
 
 // The sweep was checked with an independent implementation
@@ -26,8 +30,11 @@ const refundKey = pointFromScalar(hexAsBuffer(fixtures.refund_private_key));
 const rootHash = hashForTree({branches: fixtures.script_branches}).hash;
 
 // A fake swap service that cosigns the swap sweep with the refund key
-const makeService = () => {
+const makeService = ({respond}) => {
   const lnd = makeLnd({secret: fixtures.refund_private_key});
+
+  // The response of the service is its signature, unless it is changed
+  const change = respond || (res => res);
 
   // Cosign the sweep hash with the nonce of the client
   const cosign = async ({nonce}) => {
@@ -53,7 +60,11 @@ const makeService = () => {
   };
 
   return {
-    muSig2SignSweep: (args, metadata, cbk) => {
+    muSig2SignSweep: (args, auth, cbk) => {
+      if (auth !== metadata) {
+        return cbk([400, 'ExpectedAuthenticationMetadataPassedThrough']);
+      }
+
       if (bufferAsHex(args.payment_address) !== fundingPayment) {
         return cbk([400, 'InvalidPaymentAddressSpecified']);
       }
@@ -70,27 +81,48 @@ const makeService = () => {
         return cbk([400, 'InvalidSweepPsbtSpecified']);
       }
 
-      return cosign({nonce: args.nonce}).then(res => cbk(null, res), cbk);
+      const cosigning = cosign({nonce: args.nonce});
+
+      return cosigning.then(res => cbk(null, change(res)), cbk);
     },
   };
 };
 
+// A fake swap service that cosigns without looking at the metadata
+const openService = () => {
+  const {muSig2SignSweep} = makeService({});
+
+  return {
+    muSig2SignSweep: (args, {}, cbk) => muSig2SignSweep(args, metadata, cbk),
+  };
+};
+
+// A fake client LND that signs with the claim key
+const clientLnd = ({failures}) => makeLnd({
+  failures,
+  keys: [{family: 805, index: 0, secret: fixtures.claim_private_key}],
+});
+
+// A fake client LND where a signer method fails
+const failingLnd = method => clientLnd({
+  failures: [{method, details: 'err', type: 'signer'}],
+});
+
 const makeArgs = overrides => {
   const args = {
+    metadata,
     fee_tokens_per_vbyte: 2,
     funding_hash: fundingHash,
     funding_payment: fundingPayment,
     key_family: 805,
     key_index: 0,
-    lnd: makeLnd({
-      keys: [{family: 805, index: 0, secret: fixtures.claim_private_key}],
-    }),
+    lnd: clientLnd({}),
     network: 'btctestnet',
     output_script: fixtures.output_script,
     public_keys: [bufferAsHex(Buffer.from(refundKey))],
     root_hash: rootHash,
     script_branches: fixtures.script_branches,
-    service: makeService(),
+    service: makeService({}),
     sweep_address: fixtures.sweep_address,
     tokens: 1e6,
     transaction_id: fixtures.transaction_id,
@@ -102,11 +134,38 @@ const makeArgs = overrides => {
   return args;
 };
 
+// The sessions that the client LND started, in the order they were started
+const startedSessions = ({calls}) => calls
+  .filter(n => n.method === 'muSig2CreateSession' && !!n.response)
+  .map(n => n.response);
+
+// The indexes of the started sessions that the client LND was asked to end
+const cleanedSessions = lnd => {
+  const sessions = startedSessions(lnd);
+
+  return lnd.calls.filter(n => n.method === 'muSig2Cleanup').map(call => {
+    return sessions.findIndex(session => {
+      return session.session_id.equals(call.args.session_id);
+    });
+  });
+};
+
+// Get a signed sweep, then see which sessions the client LND was told to end
+const sweepOf = async args => {
+  try {
+    const res = await getCoopSignedTx(args);
+
+    return {...res, cleaned: cleanedSessions(args.lnd)};
+  } catch (err) {
+    return {err, cleaned: cleanedSessions(args.lnd)};
+  }
+};
+
 const tests = [
   {
     args: makeArgs({}),
     description: 'A cooperatively signed taproot sweep is assembled',
-    expected: {transaction: coopSweep},
+    expected: {cleaned: [], transaction: coopSweep},
   },
   {
     args: makeArgs({fee_tokens_per_vbyte: undefined}),
@@ -137,6 +196,24 @@ const tests = [
     args: makeArgs({lnd: undefined}),
     description: 'LND is expected',
     error: [400, 'ExpectedAuthenticatedLndToGetCoopSignedTx'],
+  },
+  {
+    args: makeArgs({metadata: undefined, service: openService()}),
+    description: 'A service that needs no metadata signs without metadata',
+    expected: {cleaned: [], transaction: coopSweep},
+  },
+  {
+    args: makeArgs({
+      metadata: undefined,
+      service: {
+        muSig2SignSweep: ({}, auth, cbk) => cbk(auth.get('Authorization')),
+      },
+    }),
+    description: 'A request without metadata has no authentication',
+    expected: {
+      cleaned: [0],
+      err: [503, 'UnexpectedErrorGettingCoopSignedTx', {err: ['']}],
+    },
   },
   {
     args: makeArgs({network: undefined}),
@@ -198,14 +275,20 @@ const tests = [
       service: {muSig2SignSweep: ({}, metadata, cbk) => cbk('err')},
     }),
     description: 'An error getting the server signature is passed back',
-    error: [503, 'UnexpectedErrorGettingCoopSignedTx', {err: 'err'}],
+    expected: {
+      cleaned: [0],
+      err: [503, 'UnexpectedErrorGettingCoopSignedTx', {err: 'err'}],
+    },
   },
   {
     args: makeArgs({
       service: {muSig2SignSweep: ({}, metadata, cbk) => cbk()},
     }),
     description: 'A response from the server is expected',
-    error: [503, 'ExpectedResponseForCoopSignTxRequest'],
+    expected: {
+      cleaned: [0],
+      err: [503, 'ExpectedResponseForCoopSignTxRequest'],
+    },
   },
   {
     args: makeArgs({
@@ -216,7 +299,10 @@ const tests = [
       },
     }),
     description: 'A server nonce is expected',
-    error: [503, 'ExpectedCoopSignNonceInCoopSignResponse'],
+    expected: {
+      cleaned: [0],
+      err: [503, 'ExpectedCoopSignNonceInCoopSignResponse'],
+    },
   },
   {
     args: makeArgs({
@@ -227,7 +313,97 @@ const tests = [
       },
     }),
     description: 'A server partial signature is expected',
-    error: [503, 'ExpectedCoopPartialSigInCoopSignResponse'],
+    expected: {
+      cleaned: [0],
+      err: [503, 'ExpectedCoopPartialSigInCoopSignResponse'],
+    },
+  },
+  {
+    args: makeArgs({
+      service: makeService({
+        respond: res => ({...res, nonce: Buffer.alloc(66, 8)}),
+      }),
+    }),
+    description: 'The session is ended when the server nonce is not valid',
+    expected: {
+      cleaned: [0],
+      err: [
+        503,
+        'UnexpectedErrorUpdatingMuSig2Session',
+        {err: makeRpcError({details: invalidNonce})},
+      ],
+    },
+  },
+  {
+    args: makeArgs({
+      service: makeService({
+        respond: res => ({...res, partial_signature: Buffer.alloc(32, 9)}),
+      }),
+    }),
+    description: 'A server signature that is not valid is not combined',
+    expected: {
+      cleaned: [0],
+      err: [
+        503,
+        'UnexpectedErrorFinishingMuSig2Session',
+        {err: makeRpcError({details: invalidSignature})},
+      ],
+    },
+  },
+  {
+    args: makeArgs({lnd: failingLnd('muSig2Sign')}),
+    description: 'The session is ended when signing fails',
+    expected: {
+      cleaned: [0],
+      err: [
+        503,
+        'UnexpectedErrorSigningMuSig2Session',
+        {err: makeRpcError({details: 'err'})},
+      ],
+    },
+  },
+  {
+    args: makeArgs({lnd: failingLnd('muSig2CombineSig')}),
+    description: 'The session is ended when combining signatures fails',
+    expected: {
+      cleaned: [0],
+      err: [
+        503,
+        'UnexpectedErrorFinishingMuSig2Session',
+        {err: makeRpcError({details: 'err'})},
+      ],
+    },
+  },
+  {
+    args: makeArgs({
+      lnd: failingLnd('muSig2Cleanup'),
+      service: {muSig2SignSweep: ({}, {}, cbk) => cbk('err')},
+    }),
+    description: 'A failure to end the session is not an error',
+    expected: {
+      cleaned: [0],
+      err: [503, 'UnexpectedErrorGettingCoopSignedTx', {err: 'err'}],
+    },
+  },
+  {
+    args: makeArgs({lnd: failingLnd('muSig2CreateSession')}),
+    description: 'There is no session to end when a session cannot be made',
+    expected: {
+      cleaned: [],
+      err: [
+        503,
+        'UnexpectedErrorCreatingMuSig2Session',
+        {err: makeRpcError({details: 'err'})},
+      ],
+    },
+  },
+  {
+    args: makeArgs({
+      lnd: failingLnd('muSig2CreateSession'),
+      sweep_address: 'sweep_address',
+    }),
+    description: 'No signing session is started for an invalid sweep address',
+    error: [400, 'FailedToAddSweepAddressOutputCalculatingTaprootOutputs'],
   },
 ];
 
@@ -236,9 +412,7 @@ tests.forEach(({args, description, error, expected}) => {
     if (!!error) {
       await rejects(getCoopSignedTx(args), error, 'Got expected error');
     } else {
-      const res = await getCoopSignedTx(args);
-
-      deepEqual(res, expected, 'Got expected result');
+      deepEqual(await sweepOf(args), expected, 'Got expected result');
     }
 
     return;

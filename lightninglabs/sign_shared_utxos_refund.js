@@ -39,6 +39,9 @@ const xOnlyKey = key => key.slice(2);
 
   A utxo without a key family or key index is at the default shared address
 
+  The fee rate has no maximum: the fee can be all of the tokens over the dust
+  limit of the refund output
+
   {
     utxos: [{
       [key_family]: <Utxo Shared Address Client Key Family Number>

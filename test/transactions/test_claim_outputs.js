@@ -6,6 +6,7 @@ const claimOutputs = require('./../../transactions/claim_outputs');
 const {swapScriptV2} = require('./../../script');
 
 const privateKey = '4af38565a8bb19480057f375400105fcfb3b6534c32fbc1039df496421012b0d';
+const refundPublicKey = '031cb9fba5d8cbc3dad06185e49de60fac484944c3c12682b604e0261b5375d3bf';
 
 const makeArgs = overrides => {
   const args = {
@@ -161,7 +162,7 @@ tests.forEach(({args, description, error, expected}) => {
   return test(description, async () => {
     const {script} = swapScriptV2({
       claim_private_key: privateKey,
-      refund_public_key: Buffer.alloc(33, 3).toString('hex'),
+      refund_public_key: refundPublicKey,
       secret: Buffer.alloc(32).toString('hex'),
       timeout: 1571879,
     });

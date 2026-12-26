@@ -1,4 +1,5 @@
 const asyncAuto = require('async/auto');
+const asyncReflect = require('async/reflect');
 const {getWalletInfo} = require('ln-service');
 const {returnResult} = require('asyncjs-util');
 
@@ -7,6 +8,8 @@ const {getHeightFromBlockstream} = require('./../blockstream');
 const {max} = Math;
 
 /** Get the chain tip height
+
+  The request function is used when lnd has no height or is still syncing
 
   {
     [lnd]: <Authenticated LND gRPC API Object>
@@ -35,22 +38,31 @@ module.exports = ({lnd, network, request}, cbk) => {
         return cbk();
       },
 
-      // Get blockstream height
-      getBlockstreamTip: ['validate', ({}, cbk) => {
-        if (!request) {
-          return cbk();
-        }
-
-        return getHeightFromBlockstream({network, request}, cbk);
-      }],
-
-      // Get wallet info
-      getLndTip: ['validate', ({}, cbk) => {
+      // Get wallet info, a failure is held on to
+      getLndTip: ['validate', asyncReflect(({}, cbk) => {
+        // Exit early when there is no lnd to ask
         if (!lnd) {
           return cbk();
         }
 
         return getWalletInfo({lnd}, cbk);
+      })],
+
+      // Get blockstream height when lnd has no height or is still syncing
+      getBlockstreamTip: ['getLndTip', ({getLndTip}, cbk) => {
+        const info = getLndTip.value || {};
+
+        // Exit early when lnd is at the chain tip, Blockstream is not asked
+        if (!!info.is_synced_to_chain) {
+          return cbk();
+        }
+
+        // Exit early when there is no request function to ask Blockstream
+        if (!request) {
+          return cbk();
+        }
+
+        return getHeightFromBlockstream({network, request}, cbk);
       }],
 
       // Chain tip height
@@ -59,10 +71,22 @@ module.exports = ({lnd, network, request}, cbk) => {
         'getLndTip',
         ({getBlockstreamTip, getLndTip}, cbk) =>
       {
-        const bsTip = !getBlockstreamTip ? Number() : getBlockstreamTip.height;
-        const lndTip = !getLndTip ? Number() : getLndTip.current_block_height;
+        // Exit early when lnd failed and there is no other height
+        if (!getBlockstreamTip && !!getLndTip.error) {
+          return cbk(getLndTip.error);
+        }
 
-        return cbk(null, {height: max(bsTip, lndTip)});
+        const info = getLndTip.value || {};
+
+        // Exit early when lnd is the only source of the height
+        if (!getBlockstreamTip) {
+          return cbk(null, {height: info.current_block_height});
+        }
+
+        // An lnd that is still syncing can be ahead of Blockstream
+        const lndHeight = info.current_block_height || Number();
+
+        return cbk(null, {height: max(getBlockstreamTip.height, lndHeight)});
       }],
     },
     returnResult({reject, resolve, of: 'tip'}, cbk));

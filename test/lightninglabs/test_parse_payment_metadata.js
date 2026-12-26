@@ -15,6 +15,17 @@ const makeAuth = ({macaroon, request, scheme}) => {
   return `${useScheme} ${useMacaroon},${useRequest}`;
 };
 
+// The size of the longest auth header that is parsed
+const maxAuthLength = 16384;
+
+// The size of an auth header that has an empty payment request
+const emptySize = makeAuth({request: 'invoice=""'}).length;
+
+// An auth header of a given size, filled out by its payment request
+const sizedAuth = size => makeAuth({
+  request: `invoice="${'a'.repeat(size - emptySize)}"`,
+});
+
 const tests = [
   {
     args: {},
@@ -76,6 +87,27 @@ const tests = [
         request: 'invoice',
       },
     },
+  },
+  {
+    args: {metadata: [sizedAuth(maxAuthLength)]},
+    description: 'An auth header of the maximum size is parsed',
+    expected: {
+      payment: {
+        id: '8bddf73f3e35daf5fb32c3ea2fc098921b0d5b8402f07081905eceada1732b39',
+        macaroon: defaultMacaroon,
+        request: 'a'.repeat(maxAuthLength - emptySize),
+      },
+    },
+  },
+  {
+    args: {metadata: [sizedAuth(maxAuthLength + 1)]},
+    description: 'An auth header that is too long is not parsed',
+    expected: {},
+  },
+  {
+    args: {metadata: [[makeAuth({})]]},
+    description: 'An auth header that is not a string is not parsed',
+    expected: {},
   },
 ];
 

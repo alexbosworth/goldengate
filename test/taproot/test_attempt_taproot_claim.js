@@ -42,6 +42,11 @@ const failingLnd = method => makeLnd({
   failures: [{method, details: 'err', type: 'wallet'}],
 });
 
+// A fake request that answers with a fee rate for the fee estimates
+const feeRequest = rate => {
+  return ({}, cbk) => cbk(null, {statusCode: 200}, {'6': rate});
+};
+
 // Get the transactions that a fake LND was asked to publish
 const publishedBy = ({calls}) => calls
   .filter(n => n.method === 'publishTransaction')
@@ -243,11 +248,30 @@ const tests = [
   },
   {
     args: makeArgs({
+      lnd: failingLnd('estimateFee'),
       min_fee_rate: undefined,
-      request: ({}, cbk) => cbk(null, {statusCode: 200}, {'6': 'rate'}),
+      request: feeRequest('rate'),
     }),
     description: 'A claim uses the default fee rate for an invalid estimate',
     expected: {fee_rate: 1, internal_key: internalKey},
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({chain: {fee_tokens_per_vbyte: 5}}),
+      min_fee_rate: undefined,
+      request: feeRequest(5000),
+    }),
+    description: 'A claim uses the lnd fee rate ahead of the request fee rate',
+    expected: {fee_rate: 5, internal_key: internalKey},
+  },
+  {
+    args: makeArgs({
+      lnd: failingLnd('estimateFee'),
+      min_fee_rate: undefined,
+      request: feeRequest(7),
+    }),
+    description: 'A claim uses the request fee rate when the lnd fee fails',
+    expected: {fee_rate: 7, internal_key: internalKey},
   },
   {
     args: makeArgs({is_dry_run: false}),

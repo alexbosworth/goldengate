@@ -6,6 +6,11 @@ const {getHeightFromBlockstream} = require('./../../blockstream');
 
 const signetTipUrl = 'https://blockstream.info/signet/api/blocks/tip/height';
 
+// Answer a request with a chain tip height
+const respondWith = height => {
+  return ({}, cbk) => cbk(null, {statusCode: 200}, height);
+};
+
 // Answer only a request for the chain tip height of signet
 const signetRequest = ({url}, cbk) => {
   if (url !== signetTipUrl) {
@@ -66,6 +71,21 @@ const tests = [
     args: makeArgs({request: ({}, cbk) => cbk(null, {statusCode: 200}, 'mm')}),
     description: 'A numeric height response is expected',
     error: [503, 'UnexpectedHeightValueInChainTipHeightResponse'],
+  },
+  {
+    args: makeArgs({request: respondWith('1.5')}),
+    description: 'A whole number height response is expected',
+    error: [503, 'UnexpectedHeightValueInChainTipHeightResponse'],
+  },
+  {
+    args: makeArgs({request: respondWith('-1')}),
+    description: 'A height response that is not negative is expected',
+    error: [503, 'UnexpectedHeightValueInChainTipHeightResponse'],
+  },
+  {
+    args: makeArgs({request: respondWith('0')}),
+    description: 'Get a height of zero from Blockstream',
+    expected: {height: 0},
   },
   {
     args: makeArgs({}),
