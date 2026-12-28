@@ -57,7 +57,7 @@
     "url": "git+https://github.com/alexbosworth/goldengate.git"
   },
   "scripts": {
-    "integration-tests": "node test/integration",
+    "integration-tests": "LN_DOCKER_DAEMONS_CLUSTERS='[{\"size\":2},{\"size\":1}]' LN_DOCKER_DAEMONS_LOWSCRYPT=1 node node_modules/ln-docker-daemons/cluster/run_tests.js --concurrency=3 \"test/integration/*.js\"",
     "test": "node --experimental-test-coverage --test test/blockstream/*.js test/chain/*.js test/funding/*.js test/grpc/*.js test/lightninglabs/*.js test/script/*.js test/service/*.js test/taproot/*.js test/transactions/*.js"
   },
   "version": "19.1.0"
